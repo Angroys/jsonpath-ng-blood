@@ -1,0 +1,315 @@
+/// Filters, comparisons, arithmetic and sorting.
+namespace jpng
+
+priv fn is_number(api: Api, v: u64) -> bool needs { Py, std.Unsafe } {
+    let t = type_of(v)
+    if t == api.t_int() || t == api.t_float() { return true }
+    if t == api.t_bool() || t == api.t_str() || t == api.t_dict() || t == api.t_list() { return false }
+    Py.i2(api.subtype(), t, api.t_int()) != 0 || Py.i2(api.subtype(), t, api.t_float()) != 0
+}
+
+/// Equality of JSON values: a boolean only equals itself, and containers compare by their items.
+priv fn json_equal(api: Api, a: u64, b: u64) -> bool needs { Py, std.Unsafe } fails { PyErr } {
+    // Owned: comparing runs Python code, which may change the containers.
+    let todo: Vec<(u64, u64)> = [(own(api, a), own(api, b))]
+    let r = try json_equal_all(api, mut todo)
+    for i in 0..todo.len() {
+        drop_ref(api, todo[i].0)
+        drop_ref(api, todo[i].1)
+    }
+    r?
+}
+priv fn json_equal_all(api: Api, mut todo: Vec<(u64, u64)>) -> bool needs { Py, std.Unsafe } fails { PyErr } {
+    while todo.len() > 0 {
+        let p = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let r = try json_equal_one(api, mut todo, p.0, p.1)
+        drop_ref(api, p.0)
+        drop_ref(api, p.1)
+        if !r? { return false }
+    }
+    true
+}
+/// Compares two values except for their items, which it adds to `todo`.
+priv fn json_equal_one(api: Api, mut todo: Vec<(u64, u64)>, l: u64, r: u64) -> bool needs { Py, std.Unsafe } fails { PyErr } {
+    if type_of(l) == api.t_bool() || type_of(r) == api.t_bool() { return l == r }
+    let ll = is_list(api, l)
+    let rl = is_list(api, r)
+    if ll && rl {
+        let n = Py.n1(api.list_size(), l)
+        if n != Py.n1(api.list_size(), r) { return false }
+        for i in 0..n { todo.push((own(api, Py.list_get(api.list_get(), l, i)), own(api, Py.list_get(api.list_get(), r, i)))) }
+        return true
+    }
+    let ld = is_dict(api, l)
+    let rd = is_dict(api, r)
+    if ld && rd {
+        if Py.n1(api.size(), l) != Py.n1(api.size(), r) { return false }
+        let pos = 0i64
+        let k = 0u64
+        let x = 0u64
+        while Py.next(api.dict_next(), l, mut pos, mut k, mut x) != 0 {
+            let y = Py.o2(api.dict_get(), r, k)
+            if y == 0 {
+                if Py.o0(api.err_occurred()) != 0 { fail PyErr {} }
+                return false
+            }
+            todo.push((own(api, x), own(api, y)))
+        }
+        return true
+    }
+    if ll || rl || ld || rd { return false }
+    !cmp(api, l, r, NE)?
+}
+
+priv fn key_error(api: Api, name: u64) -> PyErr needs { Py, std.Unsafe } {
+    // Made here, because Python takes `None` for no argument.
+    let made = try call1(api, api.e_key(), name)
+    if made is .Ok(e) {
+        Py.v2(api.err_object(), api.e_key(), e)
+        drop_ref(api, e)
+    }
+    PyErr {}
+}
+/// A comparison that only knows whether both sides are equal.
+priv fn by_equality(api: Api, op: u8, name: u64, equal: bool) -> bool needs { Py, std.Unsafe } fails { PyErr } {
+    if op == O_NE { return !equal }
+    if op == O_EQ || op == O_LE || op == O_GE { return equal }
+    if op == O_LT || op == O_GT { return false }
+    fail key_error(api, name)
+}
+priv fn regex_match(api: Api, v: u64, pattern: u64) -> bool needs { Py, std.Unsafe } fails { PyErr } {
+    if !is_a(api, v, api.t_str()) { return false }
+    let m = call2(api, api.search(), pattern, v)?
+    defer drop_ref(api, m)
+    chki(Py.i1(api.truth(), m))?
+}
+priv fn compare_json(api: Api, op: u8, name: u64, l: u64, r: u64) -> bool needs { Py, std.Unsafe } fails { PyErr } {
+    if (is_number(api, l) && is_number(api, r)) || (is_a(api, l, api.t_str()) && is_a(api, r, api.t_str())) {
+        if op == O_MATCH { return regex_match(api, l, r)? }
+        if op < O_NE || op > O_GT { fail key_error(api, name) }
+        let how = if op == O_NE { NE } else if op == O_EQ { EQ } else if op == O_LE { LE } else if op == O_LT { LT }
+            else if op == O_GE { GE } else { GT }
+        return cmp(api, l, r, how)?
+    }
+    by_equality(api, op, name, json_equal(api, l, r)?)?
+}
+
+priv fn eval_expression(mut e: E, n: Node, d: u32) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let base = e.out.len()
+    if e.slab[(d >> 10).to_u64()][(d & 1023).to_u64()].path == P_THIS { e.slab[(d >> 10).to_u64()][(d & 1023).to_u64()].idx = 0 }
+    eval(mut e, n.a, d)?
+    let mid = e.out.len()
+    let found = mid > base
+    if n.op == O_NOT {
+        drop_out(mut e, base)
+        if !found { emit(mut e, d) }
+        return
+    }
+    // The operator's text, for the exception that an unknown one raises.
+    let name = e.objs[n.at.to_u64()]
+    let kept = base
+    if n.flag {
+        // The other side is a path. Without a match on a side there is nothing to compare.
+        eval(mut e, n.b, d)?
+        let end = e.out.len()
+        if !found || end == mid {
+            let yes = by_equality(api, n.op, name, !found && end == mid)?
+            drop_out(mut e, if yes { mid } else { base })
+            if yes && !found { emit(mut e, d) }
+            return
+        }
+        for i in base..mid {
+            let x = e.out[i]
+            let l = value_of(mut e, x)?
+            for j in mid..end {
+                let y = e.out[j]
+                let r = value_of(mut e, y)?
+                if compare_json(api, n.op, name, l, r)? {
+                    e.out[i] = e.out[kept]
+                    e.out[kept] = x
+                    kept += 1
+                    break
+                }
+            }
+        }
+        drop_out(mut e, kept)
+        return
+    }
+    if !found {
+        if n.op == O_NE { emit(mut e, d) }
+        return
+    }
+    if n.op == O_NONE { return }
+    for i in base..mid {
+        let x = e.out[i]
+        let v = value_of(mut e, x)?
+        let yes = false
+        if n.val == api.none() { yes = by_equality(api, n.op, name, v == api.none())? }
+        else if n.op == O_MATCH { yes = regex_match(api, v, n.val)? }
+        else if type_of(v) == api.t_bool() || type_of(n.val) == api.t_bool() { yes = by_equality(api, n.op, name, v == n.val)? }
+        else { yes = compare_json(api, n.op, name, v, n.val)? }
+        if yes {
+            e.out[i] = e.out[kept]
+            e.out[kept] = x
+            kept += 1
+        }
+    }
+    drop_out(mut e, kept)
+}
+
+/// Applies the operator and pushes the result. Returns false for operands it does not take.
+priv fn apply(mut e: E, n: Node, l: u64, r: u64) -> bool needs { Py, std.Unsafe } fails { PyErr } {
+    let args: [u64; 2] = [l, r]
+    let v = Py.call(e.api.vectorcall(), n.val, args, 0)
+    if v == 0 {
+        catch_kind(e.api, e.api.e_type())?
+        return false
+    }
+    emit_value(mut e, v)
+    true
+}
+priv fn eval_operation(mut e: E, n: Node, d: u32) needs { Py, std.Unsafe } fails { PyErr } {
+    let base = e.out.len()
+    if n.a != NONE { eval(mut e, n.a, d)? }
+    let mid = e.out.len()
+    if n.b != NONE { eval(mut e, n.b, d)? }
+    let end = e.out.len()
+    let count = if n.a != NONE { mid - base } else if n.b != NONE { end - mid } else { 1 }
+    let good = n.a == NONE || n.b == NONE || mid - base == end - mid
+    let i = 0u64
+    while good && i < count {
+        let l = e.objs[n.at.to_u64()]
+        let r = e.objs[n.at.to_u64() + 1]
+        if n.a != NONE {
+            let x = e.out[base + i]
+            l = value_of(mut e, x)?
+        }
+        if n.b != NONE {
+            let x = e.out[mid + i]
+            r = value_of(mut e, x)?
+        }
+        good = apply(mut e, n, l, r)?
+        i += 1
+    }
+    if good { drop_below(mut e, base, end) } else { drop_out(mut e, base) }
+}
+
+/// What one element is sorted by, looked up once per expression: a value (borrowed), `not_set` for
+/// none or several, or `poison` if looking it up fails. It fails again if the sort needs the cell.
+priv fn sort_cells(mut e: E, n: Node, x: u64, cells: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let c = wrap(mut e, x)
+    e.slab[(c >> 10).to_u64()][(c & 1023).to_u64()].idx = 0
+    let base = e.out.len()
+    let floor = e.frames.len()
+    let depth = e.depth
+    for j in n.at..n.at + n.n {
+        let k = e.kids[j.to_u64()]
+        let cell = api.not_set()
+        let ran = try eval(mut e, k, c)
+        if ran is .Err(_) {
+            catch_kind(api, api.e_exception())?
+            cell = api.poison()
+            e.depth = depth
+            while e.frames.len() > floor {
+                let f = e.frames[e.frames.len() - 1]
+                e.frames.truncate(e.frames.len() - 1)
+                drop_ref(api, f.seq)
+            }
+        } else if e.out.len() - base == 1 {
+            let only = e.out[base]
+            cell = value_of(mut e, only)?
+        }
+        let _ = chki(Py.i2(api.list_append(), cells, cell))?
+        drop_out(mut e, base)
+    }
+    release(mut e, c)
+}
+
+priv fn new_list(mut e: E) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let l = chk(Py.o1(e.api.list_new(), 0))?
+    hold(mut e, l)
+}
+
+/// `sorted(value)`, or a list sorted by expressions. Python's own sort does the sorting: with
+/// values missing the order is not a total one, and the result depends on the algorithm.
+priv fn eval_sorted(mut e: E, n: Node, d: u32) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let v = value_of(mut e, d)?
+    let dict = is_dict(api, v)
+    if (dict && n.n > 0) || (!dict && !is_list(api, v)) { return }
+    let l = chk(Py.o1(api.to_list(), v))?
+    let _ = hold(mut e, l)
+    let len = Py.n1(api.list_size(), l)
+    if n.n == 0 || len < 2 {
+        if n.n == 0 { drop_ref(api, method0(api, l, api.s_sort())?) }
+        let r = own(api, l)
+        emit_value(mut e, r)
+        return
+    }
+    let cells = new_list(mut e)?
+    let order = new_list(mut e)?
+    for i in 0..len {
+        let x = Py.list_get(api.list_get(), l, i)
+        sort_cells(mut e, n, x, cells)?
+        let num = chk(Py.long_from(api.long_from(), i))?
+        let r = Py.i2(api.list_append(), order, num)
+        drop_ref(api, num)
+        let _ = chki(r)?
+    }
+    let context = new_list(mut e)?
+    let pairs = chk(Py.o1(api.to_tuple(), n.val))?
+    let _ = hold(mut e, pairs)
+    let _ = chki(Py.i2(api.list_append(), context, cells))?
+    let _ = chki(Py.i2(api.list_append(), context, pairs))?
+    let _ = chki(Py.i2(api.list_append(), context, l))?
+    // The comparison is a function of this library, bound to the table and to `context`.
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_le(api.table())
+    raw.push_u64_le(context)
+    let bound = chk(Py.bytes(api.bytes_new(), raw))?
+    let _ = hold(mut e, bound)
+    let f = chk(Py.o3(api.function_new(), api.compare_def(), bound, 0))?
+    let _ = hold(mut e, f)
+    let key = call1(api, api.cmp_to_key(), f)?
+    let _ = hold(mut e, key)
+    let sort = attr(api, order, api.s_sort())?
+    let _ = hold(mut e, sort)
+    let names = tuple1(api, own(api, api.s_key()))?
+    let _ = hold(mut e, names)
+    let args: [u64; 1] = [key]
+    drop_ref(api, chk(Py.call_kw(api.vectorcall(), sort, args, 0, names))?)
+    let sorted = new_list(mut e)?
+    for i in 0..len {
+        let over = 0i32
+        let at = Py.long_as(api.long_as(), Py.list_get(api.list_get(), order, i), mut over)
+        let _ = chki(Py.i2(api.list_append(), sorted, chk(Py.list_get(api.list_get(), l, at))?))?
+    }
+    let r = own(api, sorted)
+    emit_value(mut e, r)
+}
+
+/// Compares the elements numbered `a` and `b`: -1, 0 or 1.
+priv fn compare_elements(api: Api, context: u64, a: i64, b: i64) -> i64 needs { Py, std.Unsafe } fails { PyErr } {
+    let cells = Py.list_get(api.list_get(), context, 0)
+    let pairs = Py.list_get(api.list_get(), context, 1)
+    let n = Py.n1(api.tuple_size(), pairs)
+    for i in 0..n {
+        let l = chk(Py.list_get(api.list_get(), cells, a * n + i))?
+        let r = chk(Py.list_get(api.list_get(), cells, b * n + i))?
+        let pair = Py.o2(api.tuple_get(), pairs, i.to_u64())
+        if l == api.poison() || r == api.poison() {
+            let list = Py.list_get(api.list_get(), context, 2)
+            let x = chk(Py.list_get(api.list_get(), list, if l == api.poison() { a } else { b }))?
+            drop_ref(api, method1(api, Py.o2(api.tuple_get(), pair, 0), api.s_find(), x)?)
+            continue
+        }
+        if l == api.not_set() || r == api.not_set() || cmp(api, l, r, EQ)? { continue }
+        let less = cmp(api, l, r, LT)?
+        let down = chki(Py.i1(api.truth(), chk(Py.o2(api.tuple_get(), pair, 1))?))?
+        return if less != down { -1 } else { 1 }
+    }
+    0
+}

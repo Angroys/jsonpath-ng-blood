@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools >= 77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jsonpath-ng-blood"
+version = "1.18.0"
+description = "jsonpath-ng 1.18.0, rebuilt in Blood"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">= 3.11"
+
+[project.scripts]
+jsonpath_ng_blood = "jsonpath_ng_blood.bin.jsonpath:main"
+
+[tool.setuptools]
+packages = ["jsonpath_ng_blood", "jsonpath_ng_blood.bin", "jsonpath_ng_blood.ext"]
+package-data = { jsonpath_ng_blood = ["libjpng.*"] }

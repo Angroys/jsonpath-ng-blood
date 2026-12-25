@@ -1,0 +1,138 @@
+/// Evaluates an expression. Results are entries of `slab`, pushed on `out`.
+namespace jpng
+
+/// Entries lie in parts of this length, so that the slab grows without being copied.
+const CHUNK: u64 = 1024
+
+/// A new entry. Takes the references to `val`, `key` and `obj`.
+priv fn entry(mut e: E, d: D) -> u32 {
+    if d.parent != NONE { e.slab[(d.parent >> 10).to_u64()][(d.parent & 1023).to_u64()].rc += 1 }
+    if e.free.len() > 0 {
+        let i = e.free[e.free.len() - 1]
+        e.free.truncate(e.free.len() - 1)
+        e.slab[(i >> 10).to_u64()][(i & 1023).to_u64()] = d
+        return i
+    }
+    let last = e.slab.len()
+    if last == 0 || e.slab[last - 1].len() == CHUNK {
+        // The first part starts small, for the many small calls.
+        e.slab.push(if last == 0 { Vec.new() } else { Vec.with_capacity(CHUNK) })
+        last += 1
+    }
+    e.slab[last - 1].push(d)
+    ((last - 1) * CHUNK + e.slab[last - 1].len() - 1).to_u32()
+}
+priv fn release(mut e: E, id: u32) needs { Py, std.Unsafe } {
+    let i = id
+    while i != NONE {
+        let d = e.slab[(i >> 10).to_u64()][(i & 1023).to_u64()]
+        if d.rc > 1 {
+            e.slab[(i >> 10).to_u64()][(i & 1023).to_u64()].rc = d.rc - 1
+            return
+        }
+        // Free the entry first: letting go of an object can run Python code.
+        e.slab[(i >> 10).to_u64()][(i & 1023).to_u64()].rc = 0
+        e.free.push(i)
+        drop_ref(e.api, d.val)
+        drop_ref(e.api, d.key)
+        drop_ref(e.api, d.obj)
+        i = d.parent
+    }
+}
+priv fn emit(mut e: E, id: u32) {
+    e.slab[(id >> 10).to_u64()][(id & 1023).to_u64()].rc += 1
+    e.out.push(id)
+}
+/// Pops the results above `base`.
+priv fn drop_out(mut e: E, base: u64) needs { Py, std.Unsafe } {
+    while e.out.len() > base {
+        let i = e.out[e.out.len() - 1]
+        e.out.truncate(e.out.len() - 1)
+        release(mut e, i)
+    }
+}
+/// Removes the results in `[base, mid)` and moves the later ones down.
+priv fn drop_below(mut e: E, base: u64, mid: u64) needs { Py, std.Unsafe } {
+    for i in base..mid {
+        let id = e.out[i]
+        release(mut e, id)
+    }
+    let n = e.out.len() - mid
+    for i in 0..n { e.out[base + i] = e.out[mid + i] }
+    e.out.truncate(base + n)
+}
+
+/// An entry for a value from outside, as `DatumInContext.wrap` treats it. Borrows `v`.
+/// The `idx` of -1 marks a value that the original has not wrapped yet at this point.
+priv fn wrap(mut e: E, v: u64) -> u32 needs { Py, std.Unsafe } {
+    let r = own(e.api, v)
+    let t = type_of(v)
+    if t != e.api.t_dict() && t != e.api.t_list() && !is_scalar(e.api, v) && is_a(e.api, v, e.api.datum()) {
+        let path = if is_a(e.api, v, e.api.auto_datum()) { P_AUTO } else { P_OBJ }
+        return entry(mut e, D { val: 0, key: 0, obj: r, idx: 0, parent: NONE, rc: 1, path })
+    }
+    entry(mut e, D { val: r, key: 0, obj: 0, idx: -1, parent: NONE, rc: 1, path: P_THIS })
+}
+/// Pushes a value, giving up the reference.
+priv fn emit_value(mut e: E, v: u64) needs { Py, std.Unsafe } {
+    let i = wrap(mut e, v)
+    e.slab[(i >> 10).to_u64()][(i & 1023).to_u64()].idx = 0
+    Py.v1(e.api.decref(), v)
+    e.out.push(i)
+}
+/// Pushes a child of `d`. Borrows `val` and `key`.
+priv fn emit_child(mut e: E, d: u32, val: u64, path: u8, key: u64, idx: i64) needs { Py, std.Unsafe } {
+    let v = own(e.api, val)
+    let k = if key != 0 { own(e.api, key) } else { 0 }
+    let i = entry(mut e, D { val: v, key: k, obj: 0, idx, parent: d, rc: 1, path })
+    e.out.push(i)
+}
+
+/// The value of an entry, borrowed from it.
+priv fn value_of(mut e: E, id: u32) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let d = e.slab[(id >> 10).to_u64()][(id & 1023).to_u64()]
+    if d.val != 0 { return d.val }
+    let v = attr(e.api, d.obj, e.api.s_value())?
+    e.slab[(id >> 10).to_u64()][(id & 1023).to_u64()].val = v
+    v
+}
+
+/// The Python object for an entry (borrowed), made together with the contexts it has.
+priv fn object_of(mut e: E, id: u32) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let first = e.slab[(id >> 10).to_u64()][(id & 1023).to_u64()]
+    if first.obj != 0 { return first.obj }
+    let api = e.api
+    let chain: Vec<u32> = [id]
+    let up = first.parent
+    while up != NONE && e.slab[(up >> 10).to_u64()][(up & 1023).to_u64()].obj == 0 {
+        chain.push(up)
+        up = e.slab[(up >> 10).to_u64()][(up & 1023).to_u64()].parent
+    }
+    let context = if up == NONE { api.none() } else { e.slab[(up >> 10).to_u64()][(up & 1023).to_u64()].obj }
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        let at = chain[i]
+        let d = e.slab[(at >> 10).to_u64()][(at & 1023).to_u64()]
+        let o = chk(Py.o3(api.new_object(), api.datum(), api.empty_tuple(), 0))?
+        set_field(o, api.o_value(), own(api, d.val))
+        set_field(o, api.o_context(), own(api, context))
+        if d.path == P_FIELD || d.path == P_INDEX {
+            // The path expression is made when `path` is read.
+            set_field(o, api.o_path(), own(api, if d.path == P_FIELD { api.lazy_fields() } else { api.lazy_index() }))
+            set_field(o, api.o_key(), if d.key != 0 { own(api, d.key) } else { chk(Py.long_from(api.long_from(), d.idx))? })
+        } else {
+            set_field(o, api.o_path(), own(api, match d.path {
+                1 => api.root()
+                4 => api.len_path()
+                5 => api.keys_path()
+                6 => api.path_path()
+                _ => api.this()
+            }))
+        }
+        e.slab[(at >> 10).to_u64()][(at & 1023).to_u64()].obj = o
+        context = o
+    }
+    context
+}
+

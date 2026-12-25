@@ -1,0 +1,597 @@
+/// Changes data in place: `update`, `update_or_create` and `filter`.
+namespace jpng
+
+/// The two ways to change what an expression matches. `x` is the new value or the test.
+const UPDATE: u8 = 0
+const FILTER: u8 = 1
+
+/// Runs the first `count` steps of a path, creating what is missing if `create`.
+priv fn eval_prefix(mut e: E, n: Node, count: u32, d: u32, create: bool) needs { Py, std.Unsafe } fails { PyErr } {
+    let base = e.out.len()
+    let first = e.kids[n.at.to_u64()]
+    if create { eval_create(mut e, first, d)? } else { eval(mut e, first, d)? }
+    for s in n.at + 1..n.at + count {
+        let step = e.kids[s.to_u64()]
+        let mid = e.out.len()
+        for i in base..mid {
+            let left = e.out[i]
+            if e.slab[(left >> 10).to_u64()][(left & 1023).to_u64()].path == P_AUTO { continue }
+            if create { eval_create(mut e, step, left)? } else { eval(mut e, step, left)? }
+        }
+        drop_below(mut e, base, mid)
+    }
+}
+
+/// `find_or_create`.
+priv fn eval_create(mut e: E, id: u32, d0: u32) needs { Py, std.Unsafe } fails { PyErr } {
+    let n = e.nodes[id.to_u64()]
+    let api = e.api
+    let d = d0
+    if n.kind != K_CUSTOM && e.slab[(d >> 10).to_u64()][(d & 1023).to_u64()].path == P_RAW {
+        let raw = e.slab[(d >> 10).to_u64()][(d & 1023).to_u64()].obj
+        d = wrap(mut e, raw)
+    }
+    if n.kind == K_CHILD && e.slab[(d >> 10).to_u64()][(d & 1023).to_u64()].path == P_THIS { e.slab[(d >> 10).to_u64()][(d & 1023).to_u64()].idx = 0 }
+    match n.kind {
+        K_CHILD => {
+            deeper(mut e)?
+            eval_prefix(mut e, n, n.n, d, true)?
+            e.depth -= 1
+        }
+        K_FIELDS => {
+            let v = value_of(mut e, d)?
+            if n.flag { eval_wild(mut e, d, v, true)? } else {
+                for i in n.at..n.at + n.n {
+                    let name = e.objs[i.to_u64()]
+                    emit_field(mut e, d, v, name, true)?
+                }
+            }
+        }
+        K_INDEX => {
+            let v = value_of(mut e, d)?
+            if is_empty_dict(api, v)? {
+                v = list_key(mut e, v)?
+                set_value(mut e, d, v)?
+            }
+            pad(mut e, n, v)?
+            let now = value_of(mut e, d)?
+            eval_index(mut e, n, d, now)?
+        }
+        K_CUSTOM => eval_custom(mut e, n, d, api.s_find_or_create())?
+        _ => eval(mut e, id, d)?
+    }
+}
+
+/// `value == {}`
+priv fn is_empty_dict(api: Api, v: u64) -> bool needs { Py, std.Unsafe } fails { PyErr } {
+    if type_of(v) == api.t_dict() { return Py.n1(api.size(), v) == 0 }
+    if is_scalar(api, v) || type_of(v) == api.t_list() { return false }
+    let none = chk(Py.o0(api.dict_new()))?
+    defer drop_ref(api, none)
+    cmp(api, v, none, EQ)?
+}
+/// Puts a list with one empty dict in the dict `v`, under the key that `clean` looks for.
+priv fn list_key(mut e: E, v: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let l = new_list(mut e)?
+    append_dict(api, l)?
+    let _ = chki(Py.i3(api.set_item(), v, api.list_key(), l))?
+    l
+}
+priv fn append_dict(api: Api, l: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let x = chk(Py.o0(api.dict_new()))?
+    defer drop_ref(api, x)
+    let _ = chki(Py.i2(api.list_append(), l, x))?
+}
+/// Extends `v` with empty dicts until the largest index exists.
+priv fn pad(mut e: E, n: Node, v: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    if n.n == 0 { fail raise(api, api.e_value(), "max() iterable argument is empty") }
+    let max = e.objs[n.at.to_u64()]
+    for i in n.at + 1..n.at + n.n {
+        let x = e.objs[i.to_u64()]
+        if cmp(api, x, max, GT)? { max = x }
+    }
+    let len = length(api, v)?
+    let size = chk(Py.long_from(api.long_from(), len))?
+    defer drop_ref(api, size)
+    if !cmp(api, size, max, LE)? { return }
+    let over = 0i32
+    let last = Py.long_as(api.long_as(), max, mut over)
+    if last == -1 && over == 0 && Py.o0(api.err_occurred()) != 0 { fail PyErr {} }
+    if over > 0 { fail raise(api, api.e_value(), "the index is too large to create") }
+    let more = new_list(mut e)?
+    for _ in len..last + 1 { append_dict(api, more)? }
+    drop_ref(api, chk(Py.o2(api.add_in_place(), v, more))?)
+}
+/// Assigns to the value of a match, which also stores it in the container.
+priv fn set_value(mut e: E, id: u32, v: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let d = e.slab[(id >> 10).to_u64()][(id & 1023).to_u64()]
+    if d.path >= P_OBJ { let _ = chki(Py.i3(api.set_attr(), d.obj, api.s_value(), v))? } else {
+        if d.parent != NONE {
+            let up = value_of(mut e, d.parent)?
+            if up != api.none() { change_at(mut e, UPDATE, id, up, v)? }
+        }
+        if d.obj != 0 {
+            let old = field(d.obj, api.o_value())
+            set_field(d.obj, api.o_value(), own(api, v))
+            drop_ref(api, old)
+        }
+    }
+    let old = e.slab[(id >> 10).to_u64()][(id & 1023).to_u64()].val
+    e.slab[(id >> 10).to_u64()][(id & 1023).to_u64()].val = own(api, v)
+    // Others may still use the old value in this call.
+    if old != 0 { let _ = hold(mut e, old) }
+}
+
+/// Whether `value.get` exists.
+priv fn has_get(api: Api, v: u64) -> bool needs { Py, std.Unsafe } fails { PyErr } {
+    if plain_dict(api, v) { return true }
+    if is_scalar(api, v) { return false }
+    let m = Py.o2(api.get_attr(), v, api.s_get())
+    if m == 0 {
+        catch_kind(api, api.e_attribute())?
+        return false
+    }
+    drop_ref(api, m)
+    true
+}
+
+/// Stores a new value, or what the function `x` returns for the old one, unless that is `None`.
+priv fn store(api: Api, data: u64, key: u64, x: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    if Py.i1(api.callable(), x) == 0 {
+        let _ = chki(Py.i3(api.set_item(), data, key, x))?
+        return
+    }
+    let old = chk(Py.o2(api.get_item(), data, key))?
+    defer drop_ref(api, old)
+    let new = call3(api, x, old, data, key)?
+    defer drop_ref(api, new)
+    if new != api.none() { let _ = chki(Py.i3(api.set_item(), data, key, new))? }
+}
+priv fn store_field(api: Api, data: u64, name: u64, x: u64, create: bool) needs { Py, std.Unsafe } fails { PyErr } {
+    if create && !chki(Py.i2(api.contains(), data, name))? {
+        let new = chk(Py.o0(api.dict_new()))?
+        defer drop_ref(api, new)
+        let _ = chki(Py.i3(api.set_item(), data, name, new))?
+    }
+    if type_of(data) != api.t_bool() && chki(Py.i2(api.contains(), data, name))? { store(api, data, name, x)? }
+}
+/// Every member there is.
+priv fn store_all(mut e: E, data: u64, x: u64, create: bool, auto: bool) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let keys = keys_of(mut e, data)?
+    if keys == 0 { return }
+    for i in 0u64..Py.n1(api.tuple_size(), keys).to_u64() { store_field(api, data, Py.o2(api.tuple_get(), keys, i), x, create)? }
+    if auto && e.auto != 0 { store_field(api, data, e.auto, x, create)? }
+}
+/// Stores at one index. A list as the new value gives up its first item to each index.
+priv fn store_index(api: Api, data: u64, index: u64, x: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    if position(api, index, length(api, data)?, 0)? < 0 { return }
+    if Py.i1(api.callable(), x) != 0 || !is_list(api, x) { return store(api, data, index, x)? }
+    let zero = chk(Py.long_from(api.long_from(), 0))?
+    defer drop_ref(api, zero)
+    let item = method1(api, x, api.s_pop(), zero)?
+    defer drop_ref(api, item)
+    let _ = chki(Py.i3(api.set_item(), data, index, item))?
+}
+priv fn store_number(api: Api, data: u64, i: i64, x: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let index = chk(Py.long_from(api.long_from(), i))?
+    defer drop_ref(api, index)
+    store_index(api, data, index, x)?
+}
+priv fn store_elements(api: Api, data: u64, x: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    for i in 0..length(api, data)? { store_number(api, data, i, x)? }
+}
+
+/// Whether the test says to remove this value.
+priv fn passes(api: Api, f: u64, v: u64) -> bool needs { Py, std.Unsafe } fails { PyErr } {
+    let _ = own(api, v)
+    defer drop_ref(api, v)
+    let r = call1(api, f, v)?
+    defer drop_ref(api, r)
+    chki(Py.i1(api.truth(), r))?
+}
+priv fn remove_field(api: Api, data: u64, name: u64, f: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    if !is_dict(api, data) || !chki(Py.i2(api.contains(), data, name))? { return }
+    let v = chk(Py.o2(api.get_item(), data, name))?
+    defer drop_ref(api, v)
+    if passes(api, f, v)? { drop_ref(api, method1(api, data, api.s_pop(), name)?) }
+}
+priv fn remove_members(mut e: E, data: u64, f: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let l = items_of(mut e, data)?
+    for i in 0i64..Py.n1(api.list_size(), l) {
+        let p = pair_at(mut e, l, i)?
+        if passes(api, f, p.1)? { let _ = chki(Py.i2(api.del_item(), data, p.0))? }
+    }
+}
+/// Replaces the content of the list `data` by the items whose number is not marked.
+priv fn keep_unmarked(mut e: E, data: u64, gone: Vec<bool>) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let kept = new_list(mut e)?
+    let all = as_list(mut e, data)?
+    for i in 0..gone.len() {
+        if gone[i] || i.to_i64() >= Py.n1(api.list_size(), all) { continue }
+        let _ = chki(Py.i2(api.list_append(), kept, Py.list_get(api.list_get(), all, i.to_i64())))?
+    }
+    let _ = chki(Py.set_slice(api.list_set_slice(), data, 0, Py.n1(api.list_size(), data), kept))?
+}
+priv fn remove_elements(mut e: E, data: u64, f: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let all = as_list(mut e, data)?
+    let kept = new_list(mut e)?
+    let i = 0i64
+    while i < Py.n1(api.list_size(), all) {
+        let v = own(api, Py.list_get(api.list_get(), all, i))
+        defer drop_ref(api, v)
+        if !passes(api, f, v)? { let _ = chki(Py.i2(api.list_append(), kept, v))? }
+        i += 1
+    }
+    let n = Py.n1(api.list_size(), data)
+    if Py.n1(api.list_size(), kept) != n { let _ = chki(Py.set_slice(api.list_set_slice(), data, 0, n, kept))? }
+}
+/// Tests the elements at `places` (distinct positions) in that order, then removes them: one by one
+/// from the end if they are few and `single` is set, or all at once.
+priv fn remove_places(mut e: E, data: u64, places: Vec<i64>, f: u64, single: bool) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let gone: Vec<bool> = Vec.filled(length(api, data)?.to_u64(), false)
+    let some = 0u64
+    for p in places {
+        let index = chk(Py.long_from(api.long_from(), p))?
+        let v = Py.o2(api.get_item(), data, index)
+        drop_ref(api, index)
+        let _ = chk(v)?
+        defer drop_ref(api, v)
+        if passes(api, f, v)? {
+            gone[p.to_u64()] = true
+            some += 1
+        }
+    }
+    if some > 64 || !single {
+        if some > 0 { keep_unmarked(mut e, data, gone)? }
+        return
+    }
+    let i = gone.len()
+    while i > 0 && some > 0 {
+        i -= 1
+        if !gone[i] { continue }
+        some -= 1
+        let index = chk(Py.long_from(api.long_from(), i.to_i64()))?
+        let r = Py.i2(api.del_item(), data, index)
+        drop_ref(api, index)
+        let _ = chki(r)?
+    }
+}
+priv fn remove_indices(mut e: E, n: Node, data: u64, f: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let len = length(api, data)?
+    let seen: Vec<bool> = Vec.filled(len.to_u64(), false)
+    let places: Vec<i64> = []
+    for i in n.at..n.at + n.n {
+        let p = position(api, e.objs[i.to_u64()], len, data)?
+        if p < 0 || seen[p.to_u64()] { continue }
+        seen[p.to_u64()] = true
+        places.push(p)
+    }
+    remove_places(mut e, data, places, f, true)?
+}
+
+/// `path.update(data, x)` or `path.filter(x, data)` with the path of one match.
+priv fn change_at(mut e: E, op: u8, id: u32, data: u64, x: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let d = e.slab[(id >> 10).to_u64()][(id & 1023).to_u64()]
+    if d.path == P_FIELD {
+        if op == FILTER { return remove_field(api, data, d.key, x)? }
+        if has_get(api, data)? { store_field(api, data, d.key, x, false)? }
+        return
+    }
+    if d.path == P_INDEX {
+        if !is_list(api, data) { return }
+        let index = if d.key != 0 { own(api, d.key) } else { chk(Py.long_from(api.long_from(), d.idx))? }
+        let _ = hold(mut e, index)
+        if op == UPDATE { return store_index(api, data, index, x)? }
+        let p = position(api, index, length(api, data)?, data)?
+        if p >= 0 { remove_places(mut e, data, [p], x, true)? }
+        return
+    }
+    if d.path == P_THIS || d.path == P_ROOT {
+        if op == FILTER { let _ = passes(api, x, data)? }
+        return
+    }
+    if d.path < P_OBJ { fail raise_none(api, api.e_not_implemented()) }
+    let path = held_attr(mut e, d.obj, api.s_path())?
+    drop_ref(api, if op == UPDATE { method2(api, path, api.s_update(), data, x)? } else { method2(api, path, api.s_filter(), x, data)? })
+}
+
+/// Pushes what `..` visits inside `v`, last first.
+priv fn push_children(mut e: E, mut todo: Vec<u64>, v: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let from = todo.len()
+    if is_list(api, v) {
+        let l = as_list(mut e, v)?
+        let i = Py.n1(api.list_size(), l)
+        while i > 0 {
+            i -= 1
+            todo.push(own(api, Py.list_get(api.list_get(), l, i)))
+        }
+        return
+    }
+    if plain_dict(api, v) {
+        let pos = 0i64
+        let k = 0u64
+        let x = 0u64
+        while Py.next(api.dict_next(), v, mut pos, mut k, mut x) != 0 { todo.push(own(api, x)) }
+    } else {
+        let l = items_of(mut e, v)?
+        for i in 0i64..Py.n1(api.list_size(), l) {
+            let p = pair_at(mut e, l, i)?
+            todo.push(own(api, p.1))
+        }
+    }
+    let to = todo.len()
+    let half = (to - from) / 2
+    for i in 0..half { todo.swap(from + i, to - 1 - i) }
+}
+priv fn change_descendants(mut e: E, op: u8, n: Node, mut todo: Vec<u64>, x: u64, root: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    while todo.len() > 0 {
+        let v = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        defer drop_ref(api, v)
+        if is_scalar(api, v) || (!is_list(api, v) && !is_dict(api, v)) { continue }
+        drop_ref(api, change(mut e, op, n.b, v, x, root)?)
+        push_children(mut e, mut todo, v)?
+    }
+}
+
+/// `update` or `filter` with node `id` in the plain value `data`. Returns an owned object.
+priv fn change(mut e: E, op: u8, id: u32, data: u64, x: u64, root: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    deeper(mut e)?
+    let r = change_node(mut e, op, e.nodes[id.to_u64()], id, data, x, root)?
+    e.depth -= 1
+    r
+}
+priv fn change_node(mut e: E, op: u8, n: Node, id: u32, data: u64, x: u64, root: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let base = e.out.len()
+    match n.kind {
+        K_ROOT | K_THIS | K_SORTED | K_SUB | K_SPLIT | K_STR => {
+            if op == UPDATE { return own(api, x) }
+            return own(api, if passes(api, x, data)? { data } else { api.none() })
+        }
+        K_CHILD => {
+            let d = wrap(mut e, data)
+            eval_prefix(mut e, n, n.n - 1, d, false)?
+            release(mut e, d)
+            let last = e.kids[(n.at + n.n - 1).to_u64()]
+            for i in base..e.out.len() {
+                let m = e.out[i]
+                let v = value_of(mut e, m)?
+                drop_ref(api, change(mut e, op, last, v, x, root)?)
+            }
+        }
+        K_DESC => {
+            let d = wrap(mut e, data)
+            eval(mut e, n.a, d)?
+            release(mut e, d)
+            let todo: Vec<u64> = []
+            let i = e.out.len()
+            while i > base {
+                i -= 1
+                let m = e.out[i]
+                let v = value_of(mut e, m)?
+                todo.push(own(api, v))
+            }
+            let r = try change_descendants(mut e, op, n, mut todo, x, root)
+            for v in todo { drop_ref(api, v) }
+            let _ = r?
+        }
+        K_WHERE | K_WHERENOT => {
+            let d = wrap(mut e, data)
+            eval(mut e, id, d)?
+            release(mut e, d)
+            for i in base..e.out.len() {
+                let m = e.out[i]
+                let at = if op == UPDATE { data } else { value_of(mut e, m)? }
+                change_at(mut e, op, m, at, x)?
+            }
+        }
+        K_FIELDS => {
+            if n.flag && is_list(api, data) {
+                if op == UPDATE { store_elements(api, data, x)? } else { remove_elements(mut e, data, x)? }
+            } else if op == UPDATE {
+                if has_get(api, data)? { store_fields(mut e, n, data, x, false)? }
+            } else if n.flag {
+                if is_dict(api, data) {
+                    let keys = keys_of(mut e, data)?
+                    for i in 0u64..Py.n1(api.tuple_size(), keys).to_u64() { remove_field(api, data, Py.o2(api.tuple_get(), keys, i), x)? }
+                    if e.auto != 0 { remove_field(api, data, e.auto, x)? }
+                }
+            } else { for i in n.at..n.at + n.n { remove_field(api, data, e.objs[i.to_u64()], x)? } }
+        }
+        K_WILD => {
+            if is_list(api, data) { if op == UPDATE { store_elements(api, data, x)? } else { remove_elements(mut e, data, x)? } }
+            else if op == UPDATE { if has_get(api, data)? { store_all(mut e, data, x, false, false)? } }
+            else if is_dict(api, data) { remove_members(mut e, data, x)? }
+        }
+        K_INDEX => {
+            if !is_list(api, data) { return own(api, data) }
+            if op == FILTER { remove_indices(mut e, n, data, x)? }
+            else { for i in n.at..n.at + n.n { store_index(api, data, e.objs[i.to_u64()], x)? } }
+        }
+        K_SLICE => {
+            if op == UPDATE {
+                let d = wrap(mut e, data)
+                eval(mut e, id, d)?
+                release(mut e, d)
+                for i in base..e.out.len() {
+                    let m = e.out[i]
+                    change_at(mut e, op, m, data, x)?
+                }
+            } else if is_dict(api, data) { if n.flag { remove_members(mut e, data, x)? } }
+            else if is_list(api, data) {
+                let r = slice_range(e, n, length(api, data)?)?
+                let places: Vec<i64> = []
+                let i = r.from
+                for c in 0..r.count {
+                    places.push(i)
+                    if c + 1 < r.count { i += r.step }
+                }
+                remove_places(mut e, data, places, x, false)?
+            }
+        }
+        K_FILTER => change_filtered(mut e, op, n, data, x, root)?
+        K_CUSTOM => {
+            return if op == UPDATE { method3(api, n.obj, api.s_update_root(), data, x, root)? }
+                else { method3(api, n.obj, api.s_filter_root(), x, data, root)? }
+        }
+        _ => { fail raise_none(api, api.e_not_implemented()) }
+    }
+    drop_out(mut e, base)
+    own(api, data)
+}
+priv fn store_fields(mut e: E, n: Node, data: u64, x: u64, create: bool) needs { Py, std.Unsafe } fails { PyErr } {
+    if data == e.api.none() { return }
+    if n.flag { return store_all(mut e, data, x, create, true)? }
+    for i in n.at..n.at + n.n { store_field(e.api, data, e.objs[i.to_u64()], x, create)? }
+}
+
+/// Runs a function of an expression that is not `None`-aware: its result does not matter.
+priv fn store_plain(api: Api, data: u64, key: u64, x: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    if Py.i1(api.callable(), x) == 0 {
+        let _ = chki(Py.i3(api.set_item(), data, key, x))?
+        return
+    }
+    let old = chk(Py.o2(api.get_item(), data, key))?
+    defer drop_ref(api, old)
+    drop_ref(api, call3(api, x, old, data, key)?)
+}
+priv fn change_filtered(mut e: E, op: u8, n: Node, data: u64, x: u64, root: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let base = e.out.len()
+    // `$` means the root of the whole call.
+    let d = wrap(mut e, data)
+    if data != root {
+        let top = wrap(mut e, root)
+        e.slab[(d >> 10).to_u64()][(d & 1023).to_u64()].parent = top
+    }
+    if op == FILTER {
+        eval_filter(mut e, n, d)?
+        let i = e.out.len()
+        // Backwards, so that the positions stay right.
+        while i > base {
+            i -= 1
+            let m = e.out[i]
+            change_at(mut e, op, m, data, x)?
+        }
+    } else if is_list(api, data) {
+        let i = 0i64
+        while i < length(api, data)? {
+            let v = element(mut e, data, i, 0)?
+            emit_if(mut e, n, d, v, P_INDEX, 0, i)?
+            if e.out.len() > base {
+                drop_out(mut e, base)
+                let index = chk(Py.long_from(api.long_from(), i))?
+                defer drop_ref(api, index)
+                store_plain(api, data, index, x)?
+            }
+            i += 1
+        }
+    } else if is_dict(api, data) {
+        let l = items_of(mut e, data)?
+        for i in 0i64..Py.n1(api.list_size(), l) {
+            let p = pair_at(mut e, l, i)?
+            emit_if(mut e, n, d, p.1, P_FIELD, p.0, 0)?
+            if e.out.len() > base {
+                drop_out(mut e, base)
+                store_plain(api, data, p.0, x)?
+            }
+        }
+    }
+    drop_out(mut e, base)
+    release(mut e, d)
+}
+
+/// `update_or_create`. Returns an owned object.
+priv fn create(mut e: E, id: u32, data: u64, x: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let n = e.nodes[id.to_u64()]
+    let api = e.api
+    let base = e.out.len()
+    match n.kind {
+        K_CHILD => {
+            deeper(mut e)?
+            let d = wrap(mut e, data)
+            eval_prefix(mut e, n, n.n - 1, d, true)?
+            let last = e.kids[(n.at + n.n - 1).to_u64()]
+            for i in base..e.out.len() {
+                let m = e.out[i]
+                let v = value_of(mut e, m)?
+                drop_ref(api, create(mut e, last, v, x)?)
+            }
+            drop_out(mut e, base)
+            release(mut e, d)
+            let r = clean(mut e, data)?
+            e.depth -= 1
+            r
+        }
+        K_FIELDS => {
+            store_fields(mut e, n, data, x, true)?
+            own(api, data)
+        }
+        K_WILD => {
+            if data != api.none() { store_all(mut e, data, x, false, false)? }
+            own(api, data)
+        }
+        K_INDEX => {
+            let v = data
+            if is_empty_dict(api, v)? { v = list_key(mut e, v)? }
+            pad(mut e, n, v)?
+            for i in n.at..n.at + n.n { store_index(api, v, e.objs[i.to_u64()], x)? }
+            own(api, v)
+        }
+        K_CUSTOM => method2(api, n.obj, api.s_update_or_create(), data, x)?
+        _ => change(mut e, UPDATE, id, data, x, data)?
+    }
+}
+
+/// Replaces every dict that `list_key` marked by its list. Returns an owned object.
+priv fn clean(mut e: E, v: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    if is_scalar(api, v) { return own(api, v) }
+    if is_list(api, v) {
+        deeper(mut e)?
+        let i = 0i64
+        while i < Py.n1(api.list_size(), v) {
+            let x = Py.list_get(api.list_get(), v, i)
+            if !is_scalar(api, x) {
+                let new = clean(mut e, x)?
+                defer drop_ref(api, new)
+                if new != x { let _ = chki(Py.list_put(api.list_set_item(), v, i, own(api, new)))? }
+            }
+            i += 1
+        }
+        e.depth -= 1
+    } else if is_dict(api, v) {
+        let l = Py.o2(api.dict_get(), v, api.list_key())
+        if l == 0 && Py.o0(api.err_occurred()) != 0 { fail PyErr {} }
+        deeper(mut e)?
+        if l != 0 {
+            let r = clean(mut e, l)?
+            e.depth -= 1
+            return r
+        }
+        let pos = 0i64
+        let k = 0u64
+        let x = 0u64
+        while Py.next(api.dict_next(), v, mut pos, mut k, mut x) != 0 {
+            if is_scalar(api, x) { continue }
+            let new = clean(mut e, x)?
+            defer drop_ref(api, new)
+            if new != x { let _ = chki(Py.i3(api.dict_set(), v, k, new))? }
+        }
+        e.depth -= 1
+    }
+    own(api, v)
+}

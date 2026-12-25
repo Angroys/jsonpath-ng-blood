@@ -1,0 +1,349 @@
+/// Builds the expression objects from the tokens, with the parse tables in tables.blood.
+namespace jpng
+
+@derive(Copy)
+priv struct Sym { val: u64, ty: u8, line: i64, pos: i64, quoted: bool }
+
+/// Where the tokens come from: a string, or an iterator of Python tokens if `iter` is not 0.
+priv struct Source { lexer: Lexer, iter: u64, last: u64 = 0 }
+
+priv fn int_attr(api: Api, o: u64, name: u64) -> i64 needs { Py, std.Unsafe } fails { PyErr } {
+    let v = attr(api, o, name)?
+    defer drop_ref(api, v)
+    let over = 0i32
+    let n = Py.long_as(api.long_as(), v, mut over)
+    if n == -1 && Py.o0(api.err_occurred()) != 0 { Py.v0(api.err_clear()) }
+    n
+}
+
+priv fn read_tok(api: Api, mut s: Source) -> Tok needs { Py, std.Unsafe } fails { PyErr } {
+    if s.iter == 0 { return next_tok(api, mut s.lexer)? }
+    let o = Py.o1(api.iter_next(), s.iter)
+    if o == 0 {
+        if Py.o0(api.err_occurred()) != 0 { fail PyErr {} }
+        return Tok { ty: T_END }
+    }
+    drop_ref(api, s.last)
+    s.last = o
+    let ty = attr(api, o, api.s_type())?
+    defer drop_ref(api, ty)
+    let id = T_UNKNOWN
+    for i in 0u64..NTERM { if cmp(api, ty, Py.o2(api.tuple_get(), api.term_names(), i), EQ)? { id = i.to_u8() } }
+    let quoted = false
+    if id == T_ID {
+        let q = Py.o2(api.get_attr(), o, api.s_quoted())
+        if q == 0 { catch_kind(api, api.e_attribute())? } else {
+            quoted = chki(Py.i1(api.truth(), q))?
+            drop_ref(api, q)
+        }
+    }
+    let line = int_attr(api, o, api.s_lineno())?
+    let pos = int_attr(api, o, api.s_lexpos())?
+    Tok { ty: id, val: attr(api, o, api.s_value())?, line, pos, quoted, obj: o }
+}
+
+priv fn syntax_error(api: Api, t: Tok) -> PyErr needs { Py, std.Unsafe } fails { PyErr } {
+    if t.ty == T_END { return raise(api, api.e_parser(), "Parse error near the end of string!") }
+    let b: Vec<u32> = []
+    push_lit(mut b, "Parse error at ")
+    if t.obj != 0 {
+        let line = attr(api, t.obj, api.s_lineno())?
+        defer drop_ref(api, line)
+        push_str_of(api, mut b, line, false)?
+        push_lit(mut b, ":")
+        let col = attr(api, t.obj, api.s_col())?
+        defer drop_ref(api, col)
+        push_str_of(api, mut b, col, false)?
+    } else {
+        push_num(mut b, t.line)
+        push_lit(mut b, ":")
+        push_num(mut b, t.col)
+    }
+    push_lit(mut b, " near token ")
+    let v = tok_value(api, t)?
+    defer drop_ref(api, v)
+    push_str_of(api, mut b, v, false)?
+    push_lit(mut b, " (")
+    if t.obj != 0 {
+        let ty = attr(api, t.obj, api.s_type())?
+        defer drop_ref(api, ty)
+        push_str_of(api, mut b, ty, false)?
+    } else { push_text(api, mut b, Py.o2(api.tuple_get(), api.term_names(), t.ty.to_u64()))? }
+    push_lit(mut b, ")")
+    raise_text(api, api.e_parser(), b)
+}
+
+priv fn warn(api: Api, id: str, msg: Vec<u32>) needs { Py, std.Unsafe } fails { PyErr } {
+    let i = chk(text_lit(api, id))?
+    defer drop_ref(api, i)
+    let m = chk(Py.text(api.text_from(), 4, msg))?
+    defer drop_ref(api, m)
+    drop_ref(api, call2(api, api.warn(), i, m)?)
+}
+priv fn warn_lit(api: Api, id: str, msg: str) needs { Py, std.Unsafe } fails { PyErr } {
+    let b: Vec<u32> = []
+    push_lit(mut b, msg)
+    warn(api, id, b)?
+}
+
+priv fn list1(api: Api, item: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let l = chk(Py.o1(api.list_new(), 0))?
+    let _ = chki(Py.i2(api.list_append(), l, item))?
+    l
+}
+/// Adds the items of the list `more` to the list `l`, which nothing else uses yet.
+priv fn extend(api: Api, l: u64, more: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    for i in 0..Py.n1(api.list_size(), more) {
+        let _ = chki(Py.i2(api.list_append(), l, chk(Py.list_get(api.list_get(), more, i))?))?
+    }
+}
+priv fn list_fields(api: Api, l: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } { new_fields(api, chk(Py.o1(api.list_tuple(), l))?)? }
+priv fn bool_name(api: Api, v: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    chk(text_lit(api, if chki(Py.i1(api.truth(), v))? { "true" } else { "false" }))?
+}
+/// Calls a class with one argument.
+priv fn build(api: Api, kind: u8, a: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } { call1(api, api.kinds(kind.to_u64()), a)? }
+
+priv fn named_operator(api: Api, s: Sym, ext: bool) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let b: Vec<u32> = []
+    push_text(api, mut b, s.val)?
+    let name = Lexer { text: b, ext }
+    let n = name.text.len()
+    if ext {
+        if n == 3 && word_at(name, 0, "len") { return new_expr(api, K_LEN)? }
+        if n == 4 && word_at(name, 0, "keys") { return new_expr(api, K_KEYS)? }
+        if n == 4 && word_at(name, 0, "path") { return new_expr(api, K_PATH)? }
+        if n == 6 && word_at(name, 0, "sorted") { return build(api, K_SORTED, api.none())? }
+        if word_at(name, 0, "split(") { return build(api, K_SPLIT, s.val)? }
+        if word_at(name, 0, "sub(") { return build(api, K_SUB, s.val)? }
+        if word_at(name, 0, "str(") { return build(api, K_STR, s.val)? }
+    }
+    if n == 4 && word_at(name, 0, "this") { return new_expr(api, K_THIS)? }
+    if n == 6 && word_at(name, 0, "parent") { return new_expr(api, K_PARENT)? }
+    let m: Vec<u32> = []
+    push_lit(mut m, "Unknown named operator `")
+    m.append_copy(name.text)
+    push_lit(mut m, "` at ")
+    push_num(mut m, s.line)
+    push_lit(mut m, ":")
+    push_num(mut m, s.pos)
+    fail raise_text(api, api.e_parser(), m)
+}
+
+/// A field that stands alone beside an arithmetic operator is a string.
+priv fn operand(api: Api, v: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    if kind_of(api, v) == K_FIELDS {
+        let names = attr(api, v, api.s_fields())?
+        defer drop_ref(api, names)
+        if Py.n1(api.tuple_size(), names) == 1 { return own(api, Py.o2(api.tuple_get(), names, 0)) }
+    }
+    own(api, v)
+}
+
+priv fn expression(api: Api, target: u64, op: u64, value: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let o = new_expr(api, K_EXPR)?
+    put(api, o, api.s_target(), own(api, target))?
+    put(api, o, api.s_op(), own(api, op))?
+    put(api, o, api.s_value(), own(api, value))?
+    o
+}
+
+priv fn comparison(api: Api, target: u64, op: u64, right: Sym, rule: u8) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let regex = false
+    if rule == 30 || rule == 31 {
+        let b: Vec<u32> = []
+        push_text(api, mut b, op)?
+        regex = b.len() == 2 && b[1] == '~'
+    }
+    if rule == 31 && regex { fail raise(api, api.e_parser(), "The regex operator requires a literal pattern, not a query") }
+    if rule == 26 && !right.quoted {
+        let b: Vec<u32> = []
+        push_lit(mut b, "An unquoted word as a comparison operand is deprecated. Write `")
+        push_str_of(api, mut b, right.val, true)?
+        push_lit(mut b, "` instead.")
+        warn(api, "V2DEP05", b)?
+    }
+    if rule == 30 {
+        if !regex { return expression(api, target, op, api.none())? }
+        let null = chk(text_lit(api, "null"))?
+        defer drop_ref(api, null)
+        return expression(api, target, op, null)?
+    }
+    expression(api, target, op, right.val)?
+}
+
+/// One conjunction as one expression.
+priv fn conjunction(api: Api, l: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    if Py.n1(api.list_size(), l) == 1 { return own(api, chk(Py.list_get(api.list_get(), l, 0))?) }
+    build(api, K_AND, l)?
+}
+priv fn either(api: Api, left: u64, right: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let r = conjunction(api, right)?
+    defer drop_ref(api, r)
+    if Py.n1(api.list_size(), left) == 1 {
+        let first = chk(Py.list_get(api.list_get(), left, 0))?
+        if kind_of(api, first) == K_OR {
+            // Grow the `Or` of the step before, so that a long chain stays flat and cheap.
+            let all = attr(api, first, api.s_operands())?
+            defer drop_ref(api, all)
+            if kind_of(api, r) == K_OR {
+                let more = attr(api, r, api.s_operands())?
+                defer drop_ref(api, more)
+                extend(api, all, more)?
+            } else { let _ = chki(Py.i2(api.list_append(), all, r))? }
+            return own(api, left)
+        }
+    }
+    let l = conjunction(api, left)?
+    defer drop_ref(api, l)
+    let both = list1(api, l)?
+    defer drop_ref(api, both)
+    let _ = chki(Py.i2(api.list_append(), both, r))?
+    let or = build(api, K_OR, both)?
+    defer drop_ref(api, or)
+    list1(api, or)?
+}
+
+/// The value (owned) of a rule of the extended grammar. `s` are its symbols.
+priv fn reduce(api: Api, rule: u8, s: [Sym], ext: bool) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    match rule {
+        1 | 2 | 3 | 4 | 5 | 6 => {
+            if rule == 5 { warn_lit(api, "V2DEP01", "The `|` (union) operator is deprecated.")? }
+            if rule == 6 { warn_lit(api, "V2DEP02", "The `&` (intersection) operator is deprecated.")? }
+            let kind = match rule {
+                1 => K_CHILD
+                2 => K_DESC
+                3 => K_WHERE
+                4 => K_WHERENOT
+                5 => K_UNION
+                _ => K_INTERSECT
+            }
+            new_pair(api, kind, own(api, s[0].val), own(api, s[2].val))?
+        }
+        7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 => {
+            let l = operand(api, s[0].val)?
+            defer drop_ref(api, l)
+            let r = operand(api, s[2].val)?
+            defer drop_ref(api, r)
+            call3(api, api.kinds(K_OPER.to_u64()), l, s[1].val, r)?
+        }
+        15 => if kind_of(api, s[0].val) == K_WILD { own(api, s[0].val) } else { list_fields(api, s[0].val)? }
+        20 => named_operator(api, s[0], ext)?
+        21 | 41 => new_expr(api, K_ROOT)?
+        22 => new_index(api, chk(Py.o1(api.list_tuple(), s[1].val))?)?
+        24 => list_fields(api, s[1].val)?
+        25 => expression(api, s[0].val, api.none(), api.none())?
+        26 | 27 | 28 | 29 | 30 | 31 => comparison(api, s[0].val, s[1].val, s[2], rule)?
+        32 => new_pair(api, K_CHILD, own(api, s[0].val), list_fields(api, s[2].val)?)?
+        33 => new_pair(api, K_CHILD, own(api, s[0].val), new_index(api, chk(Py.o1(api.list_tuple(), s[2].val))?)?)?
+        34 | 68 => new_pair(api, K_CHILD, own(api, s[0].val), own(api, s[2].val))?
+        23 | 35 | 66 => own(api, s[1].val)
+        37 | 47 => new_expr(api, K_WILD)?
+        38 => {
+            let name = chk(Py.o1(api.str_of(), s[0].val))?
+            defer drop_ref(api, name)
+            list1(api, name)?
+        }
+        39 | 44 | 57 | 65 | 71 => list1(api, s[0].val)?
+        40 | 74 => new_expr(api, K_THIS)?
+        42 | 45 | 63 | 64 | 72 => {
+            if rule == 64 { warn_lit(api, "V2DEP04", "The `&` operator in filters is deprecated. Use `&&` instead.")? }
+            let more = s[s.len() - 1].val
+            if more == s[0].val { fail raise(api, api.e_parser(), "Parse error") }
+            extend(api, s[0].val, more)?
+            own(api, s[0].val)
+        }
+        43 | 46 => new_pair(api, K_CHILD, own(api, s[0].val), new_field(api, s[2].val)?)?
+        48 | 49 => {
+            let o = new_expr(api, K_SLICE)?
+            put(api, o, api.s_start(), own(api, s[0].val))?
+            put(api, o, api.s_end(), own(api, s[2].val))?
+            put(api, o, api.s_step(), own(api, if rule == 49 { s[4].val } else { api.none() }))?
+            put(api, o, api.s_wild(), own(api, api.false_()))?
+            o
+        }
+        50 => new_pair(api, K_CHILD, own(api, s[0].val), new_index(api, tuple1(api, own(api, s[2].val))?)?)?
+        55 => bool_name(api, s[0].val)?
+        56 => own(api, api.none())
+        58 => {
+            let name = bool_name(api, s[0].val)?
+            defer drop_ref(api, name)
+            list1(api, name)?
+        }
+        59 => expression(api, s[1].val, s[0].val, api.none())?
+        61 => either(api, s[0].val, s[2].val)?
+        67 => build(api, K_FILTER, s[1].val)?
+        69 => new_pair(api, K_DESC, own(api, s[0].val), own(api, s[3].val))?
+        70 => {
+            let b: Vec<u32> = []
+            push_text(api, mut b, s[0].val)?
+            let t = chk(Py.o1(api.tuple_new(), 2))?
+            let _ = chki(Py.i3(api.tuple_set(), t, 0, own(api, s[1].val)))?
+            let up = b.len() == 1 && b[0] == '/'
+            let _ = chki(Py.i3(api.tuple_set(), t, 1, own(api, if up { api.false_() } else { api.true_() })))?
+            t
+        }
+        73 => {
+            let sort = build(api, K_SORTED, s[2].val)?
+            new_pair(api, K_CHILD, own(api, s[0].val), sort)?
+        }
+        // The other rules pass on their only symbol.
+        _ => own(api, s[0].val)
+    }
+}
+
+priv fn run_parser(api: Api, mut src: Source, mut syms: Vec<Sym>, mut ahead: u64, ext: bool) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let states: Vec<u64> = [0]
+    let look = Tok { ty: T_UNKNOWN }
+    let have = false
+    loop {
+        let state = states[states.len() - 1]
+        // A state with one possible action takes it without reading a token.
+        let act = if ext { X_DEFAULT[state] } else { B_DEFAULT[state] }
+        if act == 0 {
+            if !have {
+                look = read_tok(api, mut src)?
+                ahead = look.val
+                have = true
+            }
+            act = 32767
+            if look.ty != T_UNKNOWN {
+                let at = state * NTERM + look.ty.to_u64()
+                act = if ext { X_ACTION[at] } else { B_ACTION[at] }
+            }
+            if act == 32767 { fail syntax_error(api, look)? }
+        }
+        if act > 0 {
+            if look.val == 0 { look.val = tok_value(api, look)? }
+            syms.push(Sym { val: look.val, ty: look.ty, line: look.line, pos: look.pos, quoted: look.quoted })
+            ahead = 0
+            have = false
+            states.push(act.to_u64())
+            continue
+        }
+        if act == 0 { return own(api, syms[0].val) }
+        let local = (0 - act).to_u64()
+        let rule = if ext { X_RULE[local] } else { B_RULE[local] }
+        let len = RULE_LEN[rule.to_u64()].to_u64()
+        let from = syms.len() - len
+        let val = reduce(api, rule, syms.view_of()[from..], ext)?
+        for i in from..syms.len() { drop_ref(api, syms[i].val) }
+        syms.truncate(from)
+        syms.push(Sym { val, ty: T_UNKNOWN, line: 0, pos: 0, quoted: false })
+        states.truncate(states.len() - len)
+        let at = states[states.len() - 1] * NNONT + RULE_LHS[rule.to_u64()].to_u64()
+        states.push((if ext { X_GOTO[at] } else { B_GOTO[at] }).to_u64())
+    }
+}
+
+/// Parses a string, or the tokens of `iter` if it is not 0.
+priv fn parse(api: Api, s: u64, iter: u64, ext: bool) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let src = Source { lexer: if iter == 0 { new_lexer(api, s, ext)? } else { Lexer { text: [], ext } }, iter }
+    let syms: Vec<Sym> = []
+    let ahead = 0u64
+    let r = try run_parser(api, mut src, mut syms, mut ahead, ext)
+    for i in 0..syms.len() { drop_ref(api, syms[i].val) }
+    drop_ref(api, ahead)
+    drop_ref(api, src.last)
+    r?
+}
