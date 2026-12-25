@@ -1,0 +1,232 @@
+/// What Python calls. The functions have the signature of `METH_FASTCALL`: the bound object, the
+/// arguments and their number, which _native.py keeps right. 0 means that an exception is set.
+namespace jpng
+
+priv fn int_arg(api: Api, args: u64, i: u64) -> i64 needs { Py, std.Unsafe } {
+    let over = 0i32
+    Py.long_as(api.long_as(), arg(args, i), mut over)
+}
+
+priv fn result_list(mut e: E) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let l = new_list(mut e)?
+    for i in 0..e.out.len() {
+        let id = e.out[i]
+        let o = object_of(mut e, id)?
+        let _ = chki(Py.i2(api.list_append(), l, o))?
+        // The entry is not needed any more. Contexts stay in use through their children.
+        e.out[i] = NONE
+        release(mut e, id)
+    }
+    e.out.truncate(0)
+    own(api, l)
+}
+priv fn run(mut e: E, op: i64, node: u64, kind: u8, data: u64, x: u64, root: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let id = compile_as(mut e, node, kind)?
+    match op {
+        0 | 1 => {
+            let d = wrap(mut e, data)
+            if op == 0 { eval(mut e, id, d)? } else { eval_create(mut e, id, d)? }
+            release(mut e, d)
+            result_list(mut e)?
+        }
+        2 => change(mut e, UPDATE, id, data, x, root)?
+        3 => create(mut e, id, data, x)?
+        _ => change(mut e, FILTER, id, data, x, root)?
+    }
+}
+
+/// run(op, expression, kind, data, x, root)
+@export("jp_run")
+pub fn py_run(bound: u64, args: u64, count: u64) -> u64 {
+    provide { std.Unsafe } { provide { Py } {
+        let api = bound_api(bound)
+        let e = engine(api)
+        let op = int_arg(api, args, 0)
+        let kind = int_arg(api, args, 2).to_u8()
+        let r = try run(mut e, op, arg(args, 1), kind, arg(args, 3), arg(args, 4), arg(args, 5))
+        finish(mut e)
+        r.ok() ?? 0
+    } }
+}
+
+/// parse(text, extended, iterator or None)
+@export("jp_parse")
+pub fn py_parse(bound: u64, args: u64, count: u64) -> u64 {
+    provide { std.Unsafe } { provide { Py } {
+        let api = bound_api(bound)
+        let iter = arg(args, 2)
+        parse(api, arg(args, 0), if iter == api.none() { 0 } else { iter }, arg(args, 1) == api.true_()) ?? 0
+    } }
+}
+
+/// lex(text, extended, list to append to)
+@export("jp_lex")
+pub fn py_lex(bound: u64, args: u64, count: u64) -> u64 {
+    provide { std.Unsafe } { provide { Py } {
+        let api = bound_api(bound)
+        let r = try lex_all(api, arg(args, 0), arg(args, 1) == api.true_(), arg(args, 2))
+        if r is .Err(_) { return 0 }
+        own(api, api.none())
+    } }
+}
+
+priv fn to_text(mut e: E, o: u64, kind: u8) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let b: Vec<u32> = []
+    // Kind 100 and 101 are the text of a path inside a filter.
+    if kind >= 100 { render_query(mut e, mut b, o, kind == 100)? } else { render_as(mut e, mut b, o, kind)? }
+    chk(Py.text(e.api.text_from(), 4, b))?
+}
+/// render(expression, kind)
+@export("jp_render")
+pub fn py_render(bound: u64, args: u64, count: u64) -> u64 {
+    provide { std.Unsafe } { provide { Py } {
+        let api = bound_api(bound)
+        let e = engine(api)
+        let kind = int_arg(api, args, 1).to_u8()
+        let r = try to_text(mut e, arg(args, 0), kind)
+        finish(mut e)
+        r.ok() ?? 0
+    } }
+}
+
+/// path(match, with IDs)
+@export("jp_path")
+pub fn py_path(bound: u64, args: u64, count: u64) -> u64 {
+    provide { std.Unsafe } { provide { Py } {
+        let api = bound_api(bound)
+        let e = engine(api)
+        let r = try joined_path(mut e, arg(args, 0), arg(args, 1) == api.true_())
+        finish(mut e)
+        r.ok() ?? 0
+    } }
+}
+/// join(left, right)
+@export("jp_join")
+pub fn py_join(bound: u64, args: u64, count: u64) -> u64 {
+    provide { std.Unsafe } { provide { Py } { join(bound_api(bound), arg(args, 0), arg(args, 1)) ?? 0 } }
+}
+/// uses_root(filter)
+@export("jp_uses_root")
+pub fn py_uses_root(bound: u64, args: u64, count: u64) -> u64 {
+    provide { std.Unsafe } { provide { Py } {
+        let api = bound_api(bound)
+        let e = engine(api)
+        let r = try compile_as(mut e, arg(args, 0), K_FILTER)
+        let yes = r is .Ok(_) && e.nodes[e.nodes.len() - 1].flag
+        finish(mut e)
+        if r is .Err(_) { return 0 }
+        own(api, if yes { api.true_() } else { api.false_() })
+    } }
+}
+/// equal(left, right): the equality of JSON values
+@export("jp_equal")
+pub fn py_equal(bound: u64, args: u64, count: u64) -> u64 {
+    provide { std.Unsafe } { provide { Py } {
+        let api = bound_api(bound)
+        let r = try json_equal(api, arg(args, 0), arg(args, 1))
+        match r {
+            .Ok(yes) => own(api, if yes { api.true_() } else { api.false_() })
+            .Err(_) => 0
+        }
+    } }
+}
+/// define(text, is split)
+@export("jp_define")
+pub fn py_define(bound: u64, args: u64, count: u64) -> u64 {
+    provide { std.Unsafe } { provide { Py } {
+        let api = bound_api(bound)
+        let r = try { if arg(args, 1) == api.true_() { define_split(api, arg(args, 0))? } else { define_sub(api, arg(args, 0))? } }
+        r.ok() ?? 0
+    } }
+}
+/// The comparison that Python's sort calls with two element numbers.
+@export("jp_compare")
+pub fn py_compare(bound: u64, args: u64, count: u64) -> u64 {
+    provide { std.Unsafe } { provide { Py } {
+        let api = bound_api(bound)
+        let r = try compare_elements(api, field(bound, 40), int_arg(api, args, 0), int_arg(api, args, 1))
+        match r {
+            .Ok(n) => Py.long_from(api.long_from(), n)
+            .Err(_) => 0
+        }
+    } }
+}
+
+/// The attributes of a `DatumInContext`: getters and setters for `PyGetSetDef`.
+@export("jp_get_value")
+pub fn py_get_value(o: u64, table: u64) -> u64 {
+    provide { std.Unsafe } { provide { Py } {
+        let api = read_api(table)
+        let v = field(o, api.o_value())
+        own(api, if v == 0 { api.none() } else { v })
+    } }
+}
+@export("jp_get_context")
+pub fn py_get_context(o: u64, table: u64) -> u64 {
+    provide { std.Unsafe } { provide { Py } {
+        let api = read_api(table)
+        let v = field(o, api.o_context())
+        own(api, if v == 0 { api.none() } else { v })
+    } }
+}
+@export("jp_get_path")
+pub fn py_get_path(o: u64, table: u64) -> u64 {
+    provide { std.Unsafe } { provide { Py } {
+        let api = read_api(table)
+        let r = try path_of(api, o)
+        match r {
+            .Ok(p) => own(api, if p == 0 { api.none() } else { p })
+            .Err(_) => 0
+        }
+    } }
+}
+/// Replaces a field. Deleting one is refused, by the exception for a missing attribute.
+priv fn replace(api: Api, o: u64, at: u64, v: u64) -> i32 needs { Py, std.Unsafe } {
+    if v == 0 {
+        Py.v1(api.err_none(), api.e_attribute())
+        return -1
+    }
+    let old = field(o, at)
+    set_field(o, at, own(api, v))
+    drop_ref(api, old)
+    0
+}
+/// Setting the value also stores it in the container that the match came from.
+priv fn assign(api: Api, o: u64, v: u64) -> i32 needs { Py, std.Unsafe } fails { PyErr } {
+    let context = field(o, api.o_context())
+    if v != 0 && context != 0 && context != api.none() {
+        let up = attr(api, context, api.s_value())?
+        defer drop_ref(api, up)
+        if up != api.none() {
+            let path = attr(api, o, api.s_path())?
+            defer drop_ref(api, path)
+            drop_ref(api, method2(api, path, api.s_update(), up, v)?)
+        }
+    }
+    replace(api, o, api.o_value(), v)
+}
+@export("jp_set_value")
+pub fn py_set_value(o: u64, v: u64, table: u64) -> i32 {
+    provide { std.Unsafe } { provide { Py } {
+        let r = try assign(read_api(table), o, v)
+        r.ok() ?? -1
+    } }
+}
+@export("jp_set_context")
+pub fn py_set_context(o: u64, v: u64, table: u64) -> i32 {
+    provide { std.Unsafe } { provide { Py } {
+        let api = read_api(table)
+        replace(api, o, api.o_context(), v)
+    } }
+}
+@export("jp_set_path")
+pub fn py_set_path(o: u64, v: u64, table: u64) -> i32 {
+    provide { std.Unsafe } { provide { Py } {
+        let api = read_api(table)
+        replace(api, o, api.o_path(), v)
+    } }
+}
+/// Changes together with `Api`, so that _native.py can refuse a library of another version.
+@export("jp_abi")
+pub fn py_abi() -> u64 { 3 }

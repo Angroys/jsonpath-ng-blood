@@ -1,0 +1,421 @@
+/// Writes expressions as JSONPath text, and joins the paths of a match.
+namespace jpng
+
+priv fn render_attr(mut e: E, mut b: Vec<u32>, o: u64, name: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let v = held_attr(mut e, o, name)?
+    render(mut e, mut b, v)?
+}
+priv fn render_pair(mut e: E, mut b: Vec<u32>, o: u64, between: str) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    render_attr(mut e, mut b, o, api.s_left())?
+    push_lit(mut b, between)
+    render_attr(mut e, mut b, o, api.s_right())?
+}
+/// A held tuple of the items of an attribute.
+priv fn items_attr(mut e: E, o: u64, name: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let v = held_attr(mut e, o, name)?
+    let t = chk(Py.o1(e.api.to_tuple(), v))?
+    hold(mut e, t)
+}
+
+/// `[A-Za-z_][A-Za-z0-9_@-]*`, after an optional `@`. Python's `$` also allows a last line feed.
+priv fn is_plain_name(api: Api, name: u64) -> bool needs { Py, std.Unsafe } fails { PyErr } {
+    let t: Vec<u32> = []
+    push_text(api, mut t, name)?
+    let n = t.len()
+    if n > 0 && t[n - 1] == '\n' { n -= 1 }
+    let at = if n > 0 && t[0] == '@' { 1u64 } else { 0u64 }
+    if at >= n || !letter(t[at]) { return false }
+    for i in at + 1..n { if !name_char(t[i], true) { return false } }
+    true
+}
+priv fn render_fields(mut e: E, mut b: Vec<u32>, o: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let names = items_attr(mut e, o, api.s_fields())?
+    let wild = held_attr(mut e, o, api.s_wild())? == api.true_()
+    for i in 0u64..Py.n1(api.tuple_size(), names).to_u64() {
+        if i > 0 { b.push(',') }
+        let name = Py.o2(api.tuple_get(), names, i)
+        if wild && cmp(api, name, api.star(), EQ)? {
+            b.push('*')
+            continue
+        }
+        // Names that are not text fail the way a regular expression does.
+        if !is_a(api, name, api.t_str()) { drop_ref(api, call2(api, api.match_(), api.star_pattern(), name)?) }
+        push_str_of(api, mut b, name, !is_plain_name(api, name)?)?
+    }
+}
+priv fn render_slice(mut e: E, mut b: Vec<u32>, o: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let start = held_attr(mut e, o, api.s_start())?
+    let end = held_attr(mut e, o, api.s_end())?
+    let step = held_attr(mut e, o, api.s_step())?
+    b.push('[')
+    if start != api.none() { push_str_of(api, mut b, start, false)? }
+    b.push(':')
+    if end != api.none() { push_str_of(api, mut b, end, false)? }
+    if step != api.none() {
+        b.push(':')
+        push_str_of(api, mut b, step, false)?
+    }
+    b.push(']')
+}
+/// The operands of a filter, `&&` or `||`, with parentheses around an `||` if `group`.
+priv fn render_list(mut e: E, mut b: Vec<u32>, list: u64, between: str, group: bool) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    for i in 0u64..Py.n1(api.tuple_size(), list).to_u64() {
+        if i > 0 { push_lit(mut b, between) }
+        let x = Py.o2(api.tuple_get(), list, i)
+        let paren = group && is_a(api, x, api.kinds(K_OR.to_u64()))
+        if paren { b.push('(') }
+        render(mut e, mut b, x)?
+        if paren { b.push(')') }
+    }
+}
+
+priv fn render(mut e: E, mut b: Vec<u32>, o: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let kind = kind_of(e.api, o)
+    render_as(mut e, mut b, o, kind)?
+}
+priv fn render_as(mut e: E, mut b: Vec<u32>, o: u64, kind: u8) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    deeper(mut e)?
+    match kind {
+        K_ROOT => b.push('$')
+        K_THIS => push_lit(mut b, "`this`")
+        K_WILD => b.push('*')
+        K_PARENT => push_lit(mut b, "`parent`")
+        K_LEN => push_lit(mut b, "`len`")
+        K_KEYS => push_lit(mut b, "`keys`")
+        K_PATH => push_lit(mut b, "`path`")
+        K_STR => push_lit(mut b, "`str()`")
+        K_CHILD => {
+            // Long paths lean to the left: walk down instead of calling this function again.
+            let rights: Vec<u64> = []
+            let cur = o
+            let k = kind
+            while k == K_CHILD {
+                rights.push(held_attr(mut e, cur, api.s_right())?)
+                cur = held_attr(mut e, cur, api.s_left())?
+                k = kind_of(api, cur)
+                if rights.len() > 200_000 { fail raise(api, api.e_recursion(), "maximum recursion depth exceeded") }
+            }
+            render_as(mut e, mut b, cur, k)?
+            let i = rights.len()
+            while i > 0 {
+                i -= 1
+                let r = rights[i]
+                let bracket = is_a(api, r, api.kinds(K_FILTER.to_u64()))
+                if !bracket && is_a(api, r, api.kinds(K_SORTED.to_u64())) {
+                    bracket = chki(Py.i1(api.truth(), held_attr(mut e, r, api.s_expressions())?))?
+                }
+                if !bracket { b.push('.') }
+                render(mut e, mut b, r)?
+            }
+        }
+        K_DESC => {
+            b.push('(')
+            render_pair(mut e, mut b, o, "..")?
+            b.push(')')
+        }
+        K_UNION => render_pair(mut e, mut b, o, " | ")?
+        K_INTERSECT => render_pair(mut e, mut b, o, " & ")?
+        K_WHERE | K_WHERENOT => {
+            render_attr(mut e, mut b, o, api.s_left())?
+            push_lit(mut b, if kind == K_WHERE { " where " } else { " wherenot " })
+            let r = held_attr(mut e, o, api.s_right())?
+            let paren = is_a(api, r, api.kinds(K_CHILD.to_u64())) || is_a(api, r, api.kinds(K_WHERE.to_u64()))
+            if paren { b.push('(') }
+            render(mut e, mut b, r)?
+            if paren { b.push(')') }
+        }
+        K_FIELDS => render_fields(mut e, mut b, o)?
+        K_INDEX => {
+            let l = items_attr(mut e, o, api.s_indices())?
+            b.push('[')
+            for i in 0u64..Py.n1(api.tuple_size(), l).to_u64() {
+                if i > 0 { b.push(',') }
+                push_str_of(api, mut b, Py.o2(api.tuple_get(), l, i), false)?
+            }
+            b.push(']')
+        }
+        K_SLICE => render_slice(mut e, mut b, o)?
+        K_FILTER => {
+            let l = items_attr(mut e, o, api.s_expressions())?
+            push_lit(mut b, "[?")
+            render_list(mut e, mut b, l, " && ", Py.n1(api.tuple_size(), l) > 1)?
+            b.push(']')
+        }
+        K_AND | K_OR => {
+            let l = items_attr(mut e, o, api.s_operands())?
+            render_list(mut e, mut b, l, if kind == K_AND { " && " } else { " || " }, kind == K_AND)?
+        }
+        K_OPER => {
+            render_attr(mut e, mut b, o, api.s_left())?
+            b.push(' ')
+            render_attr(mut e, mut b, o, api.s_op_symbol())?
+            b.push(' ')
+            render_attr(mut e, mut b, o, api.s_right())?
+        }
+        K_EXPR => render_expression(mut e, mut b, o)?
+        K_SORTED => {
+            let l = held_attr(mut e, o, api.s_expressions())?
+            if !chki(Py.i1(api.truth(), l))? { push_lit(mut b, "`sorted`") } else {
+                let t = items_attr(mut e, o, api.s_expressions())?
+                b.push('[')
+                for i in 0u64..Py.n1(api.tuple_size(), t).to_u64() {
+                    if i > 0 { push_lit(mut b, ", ") }
+                    let pair = Py.o2(api.tuple_get(), t, i)
+                    b.push(if chki(Py.i1(api.truth(), chk(Py.o2(api.tuple_get(), pair, 1))?))? { '\\' } else { '/' })
+                    render(mut e, mut b, chk(Py.o2(api.tuple_get(), pair, 0))?)?
+                }
+                b.push(']')
+            }
+        }
+        K_SUB => {
+            push_lit(mut b, "`sub(/")
+            render_attr(mut e, mut b, o, api.s_expr())?
+            push_lit(mut b, "/, ")
+            render_attr(mut e, mut b, o, api.s_repl())?
+            push_lit(mut b, ")`")
+        }
+        K_SPLIT => {
+            b.push('`')
+            render_attr(mut e, mut b, o, api.s_method())?
+            b.push('`')
+        }
+        _ => push_str_of(api, mut b, o, false)?
+    }
+    e.depth -= 1
+}
+
+priv fn render_expression(mut e: E, mut b: Vec<u32>, o: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let target = held_attr(mut e, o, api.s_target())?
+    let op = held_attr(mut e, o, api.s_op())?
+    let code = read_op(api, op)?
+    if code == O_NOT { b.push('!') }
+    render_query(mut e, mut b, target, true)?
+    if code == O_NOT || code == O_NONE { return }
+    b.push(' ')
+    push_str_of(api, mut b, op, false)?
+    b.push(' ')
+    let v = held_attr(mut e, o, api.s_value())?
+    if v == api.none() { push_lit(mut b, "null") }
+    else if v == api.true_() { push_lit(mut b, "true") }
+    else if v == api.false_() { push_lit(mut b, "false") }
+    else if is_a(api, v, api.kinds(0)) { render_query(mut e, mut b, v, true)? }
+    else { push_str_of(api, mut b, v, is_a(api, v, api.t_str()))? }
+}
+
+/// A path inside a filter. The tested value is `@` where the path begins and "`this`" elsewhere.
+priv fn render_query(mut e: E, mut b: Vec<u32>, o: u64, leading: bool) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    deeper(mut e)?
+    if leading && is_a(api, o, api.kinds(K_THIS.to_u64())) { b.push('@') }
+    else if is_a(api, o, api.kinds(K_CHILD.to_u64())) {
+        let l = held_attr(mut e, o, api.s_left())?
+        render_query(mut e, mut b, l, leading)?
+        let right: Vec<u32> = []
+        let r = held_attr(mut e, o, api.s_right())?
+        render_query(mut e, mut right, r, false)?
+        if right.len() == 0 || right[0] != '[' { b.push('.') }
+        b.append_copy(right)
+    } else if is_a(api, o, api.kinds(K_DESC.to_u64())) {
+        b.push('(')
+        let l = held_attr(mut e, o, api.s_left())?
+        render_query(mut e, mut b, l, leading)?
+        push_lit(mut b, "..")
+        let r = held_attr(mut e, o, api.s_right())?
+        render_query(mut e, mut b, r, false)?
+        b.push(')')
+    } else if is_a(api, o, api.kinds(K_OPER.to_u64())) {
+        for side in 0..2 {
+            let x = held_attr(mut e, o, if side == 0 { api.s_left() } else { api.s_right() })?
+            let paren = is_a(api, x, api.kinds(K_OPER.to_u64()))
+            if paren { b.push('(') }
+            render_query(mut e, mut b, x, true)?
+            if paren { b.push(')') }
+            if side == 0 {
+                b.push(' ')
+                render_attr(mut e, mut b, o, api.s_op_symbol())?
+                b.push(' ')
+            }
+        }
+    } else { render(mut e, mut b, o)? }
+    e.depth -= 1
+}
+
+/// `left.child(right)`. Returns an owned object.
+priv fn join(api: Api, left: u64, right: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let this = api.kinds(K_THIS.to_u64())
+    let root = api.kinds(K_ROOT.to_u64())
+    if is_a(api, left, this) || is_a(api, left, root) { return own(api, right) }
+    if is_a(api, right, this) { return own(api, left) }
+    if is_a(api, right, root) { return own(api, right) }
+    new_pair(api, K_CHILD, own(api, left), own(api, right))?
+}
+
+/// The path of a match, made now if it was not needed before. Borrowed from the match.
+priv fn path_of(api: Api, o: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let p = field(o, api.o_path())
+    if p != api.lazy_fields() && p != api.lazy_index() { return p }
+    let key = field(o, api.o_key())
+    let new = if p == api.lazy_fields() { new_field(api, key)? } else { new_index(api, tuple1(api, own(api, key))?)? }
+    set_field(o, api.o_path(), new)
+    set_field(o, api.o_key(), 0)
+    drop_ref(api, p)
+    drop_ref(api, key)
+    new
+}
+
+/// One step of the path to a match (owned). With `ids`, the ID that its value holds, if it does.
+priv fn segment(mut e: E, o: u64, ids: bool) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    if ids {
+        let v = held_attr(mut e, o, api.s_value())?
+        let id = Py.o2(api.get_item(), v, if e.auto == 0 { api.none() } else { e.auto })
+        if id != 0 {
+            let s = Py.o1(api.str_of(), id)
+            drop_ref(api, id)
+            if s != 0 {
+                defer drop_ref(api, s)
+                return new_field(api, s)?
+            }
+        }
+        if Py.i1(api.err_matches(), api.e_key()) == 0 { catch_lookup(api)? } else { Py.v0(api.err_clear()) }
+    }
+    attr(api, o, api.s_path())?
+}
+/// `full_path`, or `id_pseudopath` with `ids`. Returns an owned object.
+priv fn joined_path(mut e: E, o: u64, ids: bool) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let chain: Vec<u64> = [o]
+    let cur = o
+    while true {
+        cur = held_attr(mut e, cur, api.s_context())?
+        if cur == api.none() { break }
+        chain.push(cur)
+    }
+    let i = chain.len() - 1
+    let acc = segment(mut e, chain[i], ids)?
+    while i > 0 {
+        i -= 1
+        let left = hold(mut e, acc)
+        let right = segment(mut e, chain[i], ids)?
+        let _ = hold(mut e, right)
+        acc = if is_a(api, left, api.kinds(0)) && kind_of(api, left) != K_CUSTOM { join(api, left, right)? }
+            else { method1(api, left, api.s_child(), right)? }
+    }
+    acc
+}
+
+priv fn skip_space(api: Api, t: Vec<u32>, from: u64) -> u64 needs { Py, std.Unsafe } {
+    let i = from
+    while i < t.len() && space(api, t[i]) { i += 1 }
+    i
+}
+/// The text `[from, to)` without white space around it, as a Python string.
+priv fn stripped(api: Api, t: Vec<u32>, from: u64, to: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let a = from
+    let b = to
+    while a < b && space(api, t[a]) { a += 1 }
+    while b > a && space(api, t[b - 1]) { b -= 1 }
+    chk(Py.text(api.text_from(), 4, t.view_of()[a..b]))?
+}
+priv fn slice_text(api: Api, t: Vec<u32>, from: u64, to: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    chk(Py.text(api.text_from(), 4, t.view_of()[from..to]))?
+}
+
+/// The pattern and replacement in `sub(/pattern/, replacement)`, or `None`.
+priv fn define_sub(api: Api, method: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let l = Lexer { text: [], ext: true }
+    push_text(api, mut l.text, method)?
+    let none = own(api, api.none())
+    if !word_at(l, 0, "sub(/") { return none }
+    // Up to the last `)` of the first line.
+    let end = 0u64
+    let i = 5u64
+    while i < l.text.len() && l.text[i] != '\n' {
+        if l.text[i] == ')' { end = i }
+        i += 1
+    }
+    if end == 0 { return none }
+    // The last `/,` that white space follows ends the pattern.
+    let j = end
+    while j >= 8 {
+        j -= 1
+        if space(api, l.text[j]) && l.text[j - 1] == ',' && l.text[j - 2] == '/' && j - 2 >= 5 {
+            let t = chk(Py.o1(api.tuple_new(), 2))?
+            let _ = chki(Py.i3(api.tuple_set(), t, 0, stripped(api, l.text, 5, j - 2)?))?
+            let _ = chki(Py.i3(api.tuple_set(), t, 1, stripped(api, l.text, j, end)?))?
+            drop_ref(api, none)
+            return t
+        }
+    }
+    none
+}
+
+/// The end of an optional minus and digits at `at`, or 0.
+priv fn number_end(api: Api, t: Vec<u32>, at: u64) -> u64 needs { Py, std.Unsafe } {
+    let i = if at < t.len() && t[at] == '-' { at + 1 } else { at }
+    let first = i
+    while i < t.len() && digit(api, t[i]) { i += 1 }
+    if i == first { 0 } else { i }
+}
+/// Matches the rest of `split(chars, segment, max)` after the characters: `, segment, max)`.
+priv fn split_tail(api: Api, t: Vec<u32>, at: u64, mut seg: u64, mut seg_end: u64, mut max: u64, mut max_end: u64) -> bool needs { Py, std.Unsafe } {
+    let i = skip_space(api, t, at)
+    if i >= t.len() || t[i] != ',' { return false }
+    seg = skip_space(api, t, i + 1)
+    seg_end = if seg < t.len() && t[seg] == '*' { seg + 1 } else { number_end(api, t, seg) }
+    if seg_end == 0 { return false }
+    i = skip_space(api, t, seg_end)
+    if i >= t.len() || t[i] != ',' { return false }
+    max = skip_space(api, t, i + 1)
+    max_end = number_end(api, t, max)
+    if max_end == 0 { return false }
+    i = skip_space(api, t, max_end)
+    i < t.len() && t[i] == ')'
+}
+/// The characters, segment and limit in `split(chars, segment, max_split)`, or `None`.
+priv fn define_split(api: Api, method: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let l = Lexer { text: [], ext: true }
+    push_text(api, mut l.text, method)?
+    if !word_at(l, 0, "split") { return own(api, api.none()) }
+    let open = skip_space(api, l.text, 5)
+    if open >= l.text.len() || l.text[open] != '(' { return own(api, api.none()) }
+    let run = skip_space(api, l.text, open + 1)
+    let starts: Vec<u64> = [run]
+    // White space may itself be what to split at: then its last character is.
+    if run > open + 1 { starts.push(run - 1) }
+    let seg = 0u64
+    let seg_end = 0u64
+    let max = 0u64
+    let max_end = 0u64
+    for start in starts {
+        let quote = peek(l, start)
+        let quoted = quote == '\'' || quote == '"'
+        for pass in 0..2 {
+            if pass == 0 && !quoted { continue }
+            let from = if pass == 0 { start + 1 } else { start }
+            // The characters reach as far as they can. A run of white space is taken whole.
+            let to = from
+            while to < l.text.len() && l.text[to] != '\n' { to += 1 }
+            while to > from {
+                let split_run = to < l.text.len() && l.text[to] != '\n' && space(api, l.text[to]) && space(api, l.text[to - 1])
+                let after = if pass == 0 { to + 1 } else { to }
+                if !split_run && (pass == 1 || peek(l, to) == quote)
+                    && split_tail(api, l.text, after, mut seg, mut seg_end, mut max, mut max_end) {
+                    let t = chk(Py.o1(api.tuple_new(), 3))?
+                    let _ = chki(Py.i3(api.tuple_set(), t, 0, slice_text(api, l.text, from, to)?))?
+                    let _ = chki(Py.i3(api.tuple_set(), t, 1, slice_text(api, l.text, seg, seg_end)?))?
+                    let _ = chki(Py.i3(api.tuple_set(), t, 2, slice_text(api, l.text, max, max_end)?))?
+                    return t
+                }
+                to -= 1
+            }
+        }
+    }
+    own(api, api.none())
+}

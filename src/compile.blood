@@ -1,0 +1,178 @@
+/// Reads the expression objects once per call into flat nodes.
+namespace jpng
+
+const O_NONE: u8 = 0
+const O_NOT: u8 = 1
+const O_NE: u8 = 2
+const O_EQ: u8 = 3
+const O_LE: u8 = 4
+const O_LT: u8 = 5
+const O_GE: u8 = 6
+const O_GT: u8 = 7
+const O_MATCH: u8 = 8
+const O_BAD: u8 = 9
+
+priv fn held_attr(mut e: E, o: u64, name: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let v = attr(e.api, o, name)?
+    hold(mut e, v)
+}
+priv fn add_node(mut e: E, n: Node) -> u32 {
+    e.nodes.push(n)
+    (e.nodes.len() - 1).to_u32()
+}
+priv fn read_op(api: Api, op: u64) -> u8 needs { Py, std.Unsafe } fails { PyErr } {
+    if op == api.none() { return O_NONE }
+    if !is_a(api, op, api.t_str()) { return O_BAD }
+    let b: Vec<u32> = []
+    push_text(api, mut b, op)?
+    if b.len() == 0 || b.len() > 2 { return O_BAD }
+    if b.len() == 1 {
+        if b[0] == '!' { return O_NOT }
+        if b[0] == '=' { return O_EQ }
+        if b[0] == '<' { return O_LT }
+        if b[0] == '>' { return O_GT }
+        return O_BAD
+    }
+    if b[0] == '=' && b[1] == '~' { return O_MATCH }
+    if b[1] != '=' { return O_BAD }
+    if b[0] == '=' { return O_EQ }
+    if b[0] == '!' { return O_NE }
+    if b[0] == '<' { return O_LE }
+    if b[0] == '>' { return O_GE }
+    O_BAD
+}
+
+/// Compiles the expressions of a list and returns their range in `kids`.
+priv fn compile_list(mut e: E, list: u64, pairs: bool) -> (u32, u32) needs { Py, std.Unsafe } fails { PyErr } {
+    let t = chk(Py.o1(e.api.to_tuple(), list))?
+    let _ = hold(mut e, t)
+    let ids: Vec<u32> = []
+    for i in 0u64..Py.n1(e.api.tuple_size(), t).to_u64() {
+        let x = Py.o2(e.api.tuple_get(), t, i)
+        if pairs {
+            let two = chk(Py.o1(e.api.to_tuple(), x))?
+            let _ = hold(mut e, two)
+            x = chk(Py.o2(e.api.tuple_get(), two, 0))?
+        }
+        ids.push(compile(mut e, x)?)
+    }
+    let at = e.kids.len().to_u32()
+    e.kids.append_copy(ids)
+    (at, ids.len().to_u32())
+}
+priv fn compile(mut e: E, o: u64) -> u32 needs { Py, std.Unsafe } fails { PyErr } {
+    let k = kind_of(e.api, o)
+    compile_as(mut e, o, k)?
+}
+
+priv fn compile_as(mut e: E, o: u64, kind: u8) -> u32 needs { Py, std.Unsafe } fails { PyErr } {
+    deeper(mut e)?
+    let api = e.api
+    let n = Node { kind, obj: o }
+    if kind == K_CHILD {
+        // A path is a chain of `Child`s on the left. It becomes one list of steps.
+        let rights: Vec<u64> = []
+        let cur = o
+        let k = kind
+        while k == K_CHILD {
+            rights.push(held_attr(mut e, cur, api.s_right())?)
+            cur = held_attr(mut e, cur, api.s_left())?
+            k = kind_of(api, cur)
+            if rights.len() > 200_000 { fail raise(api, api.e_recursion(), "maximum recursion depth exceeded") }
+        }
+        let steps: Vec<u32> = [compile_as(mut e, cur, k)?]
+        let i = rights.len()
+        while i > 0 {
+            i -= 1
+            steps.push(compile(mut e, rights[i])?)
+        }
+        n.at = e.kids.len().to_u32()
+        n.n = steps.len().to_u32()
+        e.kids.append_copy(steps)
+    } else if kind == K_FIELDS || kind == K_INDEX {
+        if kind == K_FIELDS { n.flag = held_attr(mut e, o, api.s_wild())? == api.true_() }
+        let list = attr(api, o, if kind == K_FIELDS { api.s_fields() } else { api.s_indices() })?
+        let t = Py.o1(api.to_tuple(), list)
+        drop_ref(api, list)
+        let _ = hold(mut e, chk(t)?)
+        n.val = t
+        n.at = e.objs.len().to_u32()
+        n.n = Py.n1(api.tuple_size(), t).to_u32()
+        for i in 0u64..n.n.to_u64() { e.objs.push(Py.o2(api.tuple_get(), t, i)) }
+    } else if kind == K_SLICE {
+        n.flag = held_attr(mut e, o, api.s_wild())? == api.true_()
+        n.at = e.objs.len().to_u32()
+        let start = held_attr(mut e, o, api.s_start())?
+        let end = held_attr(mut e, o, api.s_end())?
+        let step = held_attr(mut e, o, api.s_step())?
+        e.objs.append_copy([start, end, step])
+    } else if kind == K_DESC || kind == K_WHERE || kind == K_WHERENOT || kind == K_UNION || kind == K_INTERSECT {
+        let l = held_attr(mut e, o, api.s_left())?
+        n.a = compile(mut e, l)?
+        let r = held_attr(mut e, o, api.s_right())?
+        n.b = compile(mut e, r)?
+    } else if kind == K_OPER {
+        // An operand is a path or a constant.
+        let l = held_attr(mut e, o, api.s_left())?
+        let r = held_attr(mut e, o, api.s_right())?
+        n.at = e.objs.len().to_u32()
+        e.objs.append_copy([l, r])
+        if is_a(api, l, api.kinds(0)) { n.a = compile(mut e, l)? }
+        if is_a(api, r, api.kinds(0)) { n.b = compile(mut e, r)? }
+        n.val = held_attr(mut e, o, api.s_op())?
+    } else if kind == K_FILTER || kind == K_AND || kind == K_OR {
+        let list = held_attr(mut e, o, if kind == K_FILTER { api.s_expressions() } else { api.s_operands() })?
+        let r = compile_list(mut e, list, false)?
+        n.at = r.0
+        n.n = r.1
+        if kind == K_FILTER { for i in n.at..n.at + n.n { if uses_root(e, e.kids[i.to_u64()]) { n.flag = true } } }
+    } else if kind == K_EXPR {
+        let target = held_attr(mut e, o, api.s_target())?
+        n.a = compile(mut e, target)?
+        let op = held_attr(mut e, o, api.s_op())?
+        n.op = read_op(api, op)?
+        n.at = e.objs.len().to_u32()
+        e.objs.push(op)
+        n.val = held_attr(mut e, o, api.s_value())?
+        if is_a(api, n.val, api.kinds(0)) {
+            n.flag = true
+            n.b = compile(mut e, n.val)?
+        }
+    } else if kind == K_SORTED {
+        n.val = held_attr(mut e, o, api.s_expressions())?
+        if chki(Py.i1(api.truth(), n.val))? {
+            let r = compile_list(mut e, n.val, true)?
+            n.at = r.0
+            n.n = r.1
+        }
+    } else if kind == K_CUSTOM && is_a(api, o, api.kinds(0)) {
+        // Only `uses_root` looks at these.
+        for side in 0..2 {
+            let v = Py.o2(api.get_attr(), o, if side == 0 { api.s_left() } else { api.s_right() })
+            if v == 0 {
+                catch_kind(api, api.e_attribute())?
+                continue
+            }
+            let _ = hold(mut e, v)
+            if is_a(api, v, api.kinds(0)) {
+                let c = compile(mut e, v)?
+                if side == 0 { n.a = c } else { n.b = c }
+            }
+        }
+    }
+    e.depth -= 1
+    add_node(mut e, n)
+}
+
+/// Whether a filter's expression refers to `$`. What sorts inside it sort by does not count.
+priv fn uses_root(e: E, id: u32) -> bool {
+    let n = e.nodes[id.to_u64()]
+    if n.kind == K_ROOT { return true }
+    if n.kind == K_SORTED { return false }
+    if n.a != NONE && uses_root(e, n.a) { return true }
+    if n.b != NONE && uses_root(e, n.b) { return true }
+    if n.kind == K_CHILD || n.kind == K_FILTER || n.kind == K_AND || n.kind == K_OR {
+        for i in n.at..n.at + n.n { if uses_root(e, e.kids[i.to_u64()]) { return true } }
+    }
+    false
+}

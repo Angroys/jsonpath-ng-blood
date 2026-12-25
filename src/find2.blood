@@ -1,0 +1,602 @@
+/// The expressions that select members and elements, and `eval`, which runs any expression.
+namespace jpng
+
+/// `keys()` of a value as a tuple held until the end of the call, or 0 if it has none.
+priv fn keys_of(mut e: E, v: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    if is_scalar(e.api, v) || type_of(v) == e.api.t_list() { return 0 }
+    let args: [u64; 1] = [v]
+    let k = Py.call(e.api.method(), e.api.s_keys(), args, 0)
+    if k == 0 {
+        catch_kind(e.api, e.api.e_attribute())?
+        return 0
+    }
+    let t = Py.o1(e.api.to_tuple(), k)
+    drop_ref(e.api, k)
+    if t == 0 {
+        catch_kind(e.api, e.api.e_attribute())?
+        return 0
+    }
+    hold(mut e, t)
+}
+/// `list(value.items())`, held until the end of the call.
+priv fn items_of(mut e: E, v: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let items = method0(e.api, v, e.api.s_items())?
+    let l = Py.o1(e.api.to_list(), items)
+    drop_ref(e.api, items)
+    let good = chk(l)?
+    hold(mut e, good)
+}
+/// The value as a list that can be read by position: itself, or a copy held until the end.
+priv fn as_list(mut e: E, v: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    if type_of(v) == e.api.t_list() { return v }
+    let l = chk(Py.o1(e.api.to_list(), v))?
+    hold(mut e, l)
+}
+/// Item `i` of a list of pairs, borrowed.
+priv fn pair_at(mut e: E, list: u64, i: i64) -> (u64, u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let p = chk(Py.list_get(api.list_get(), list, i))?
+    let two = chk(Py.o1(api.to_tuple(), p))?
+    let t = hold(mut e, two)
+    let n = Py.n1(api.tuple_size(), t)
+    if n > 2 { fail raise(api, api.e_value(), "too many values to unpack (expected 2)") }
+    if n < 2 { fail raise(api, api.e_value(), if n == 1 { "not enough values to unpack (expected 2, got 1)" } else { "not enough values to unpack (expected 2, got 0)" }) }
+    (Py.o2(api.tuple_get(), t, 0), Py.o2(api.tuple_get(), t, 1))
+}
+
+/// Whether a field name is the one that stands for generated IDs.
+priv fn is_auto(e: E, name: u64) -> bool needs { Py, std.Unsafe } fails { PyErr } {
+    if e.auto == 0 { return name == e.api.none() }
+    name == e.auto || cmp(e.api, name, e.auto, EQ)?
+}
+/// Clears a TypeError or AttributeError, or fails with anything else.
+priv fn catch_lookup(api: Api) needs { Py, std.Unsafe } fails { PyErr } {
+    if Py.i1(api.err_matches(), api.e_type()) == 0 { catch_kind(api, api.e_attribute())? } else { Py.v0(api.err_clear()) }
+}
+
+/// Pushes the member `name` of `v`, if there is one. Values without a usable `get` have no members.
+priv fn emit_field(mut e: E, d: u32, v: u64, name: u64, create: bool) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    if is_auto(e, name)? {
+        let of = object_of(mut e, d)?
+        let o = call1(api, api.auto_datum(), of)?
+        let i = entry(mut e, D { val: 0, key: 0, obj: o, idx: 0, parent: NONE, rc: 1, path: P_AUTO })
+        e.out.push(i)
+        return
+    }
+    if is_scalar(api, v) || type_of(v) == api.t_list() { return }
+    let got = 0u64
+    if plain_dict(api, v) {
+        got = Py.o2(api.dict_get(), v, name)
+        if got == 0 && Py.o0(api.err_occurred()) != 0 {
+            catch_lookup(api)?
+            return
+        }
+    } else {
+        let args: [u64; 3] = [v, name, api.not_set()]
+        got = Py.call(api.method(), api.s_get(), args, 0)
+        if got == 0 {
+            catch_lookup(api)?
+            return
+        }
+        let _ = hold(mut e, got)
+        if got == api.not_set() { got = 0 }
+    }
+    if got == 0 {
+        if !create { return }
+        got = chk(Py.o0(api.dict_new()))?
+        let _ = hold(mut e, got)
+        if Py.i3(api.set_item(), v, name, got) < 0 {
+            catch_lookup(api)?
+            return
+        }
+    }
+    emit_child(mut e, d, got, P_FIELD, name, 0)
+}
+
+/// Every element of a list or tuple.
+priv fn emit_elements(mut e: E, d: u32, v: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let l = as_list(mut e, v)?
+    let i = 0i64
+    while i < Py.n1(e.api.list_size(), l) {
+        let x = Py.list_get(e.api.list_get(), l, i)
+        emit_child(mut e, d, x, P_INDEX, 0, i)
+        i += 1
+    }
+}
+/// Every item of a dict.
+priv fn emit_items(mut e: E, d: u32, v: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    if plain_dict(e.api, v) {
+        let pos = 0i64
+        let k = 0u64
+        let x = 0u64
+        while Py.next(e.api.dict_next(), v, mut pos, mut k, mut x) != 0 { emit_child(mut e, d, x, P_FIELD, k, 0) }
+        return
+    }
+    let l = items_of(mut e, v)?
+    for i in 0i64..Py.n1(e.api.list_size(), l) {
+        let p = pair_at(mut e, l, i)?
+        emit_child(mut e, d, p.1, P_FIELD, p.0, 0)
+    }
+}
+priv fn eval_wild(mut e: E, d: u32, v: u64, by_name: bool) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    if is_scalar(api, v) { return }
+    if is_list(api, v) || is_a(api, v, api.t_tuple()) {
+        emit_elements(mut e, d, v)?
+        return
+    }
+    if e.auto == 0 && !by_name && is_dict(api, v) {
+        emit_items(mut e, d, v)?
+        return
+    }
+    let keys = keys_of(mut e, v)?
+    if keys == 0 { return }
+    for i in 0u64..Py.n1(api.tuple_size(), keys).to_u64() {
+        let k = Py.o2(api.tuple_get(), keys, i)
+        emit_field(mut e, d, v, k, false)?
+    }
+    if e.auto != 0 {
+        let name = e.auto
+        emit_field(mut e, d, v, name, false)?
+    }
+}
+
+/// Resolves an index object: its position in a sequence of `len`, or -1 if it is out of range.
+/// Anything but an int is compared and used the way Python does, which fails. If `seq` is 0, the
+/// caller does that and only needs to know that it is in range.
+priv fn position(api: Api, index: u64, len: i64, seq: u64) -> i64 needs { Py, std.Unsafe } fails { PyErr } {
+    let over = 0i32
+    let i = Py.long_as(api.long_as(), index, mut over)
+    if over != 0 { return -1 }
+    if i == -1 && Py.o0(api.err_occurred()) != 0 {
+        Py.v0(api.err_clear())
+        let low = chk(Py.long_from(api.long_from(), 0 - len))?
+        defer drop_ref(api, low)
+        if !cmp(api, low, index, LE)? { return -1 }
+        let high = chk(Py.long_from(api.long_from(), len))?
+        defer drop_ref(api, high)
+        if !cmp(api, index, high, LT)? { return -1 }
+        if seq == 0 { return 0 }
+        drop_ref(api, chk(Py.o2(api.get_item(), seq, index))?)
+        return -1
+    }
+    if i >= len || i < 0 - len { return -1 }
+    if i < 0 { i + len } else { i }
+}
+/// Element `i` of a list, tuple or a subclass of them, borrowed or held.
+priv fn element(mut e: E, seq: u64, i: i64, index: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    if type_of(seq) == api.t_list() { return chk(Py.list_get(api.list_get(), seq, i))? }
+    let o = if index != 0 { own(api, index) } else { chk(Py.long_from(api.long_from(), i))? }
+    let v = Py.o2(api.get_item(), seq, o)
+    drop_ref(api, o)
+    let good = chk(v)?
+    hold(mut e, good)
+}
+priv fn is_array(api: Api, v: u64) -> bool needs { Py, std.Unsafe } {
+    let t = type_of(v)
+    if t == api.t_list() || t == api.t_tuple() { return true }
+    if t == api.t_dict() || is_scalar(api, v) { return false }
+    is_list(api, v) || is_a(api, v, api.t_tuple())
+}
+priv fn length(api: Api, v: u64) -> i64 needs { Py, std.Unsafe } fails { PyErr } {
+    let n = Py.n1(api.size(), v)
+    if n < 0 { fail PyErr {} }
+    n
+}
+
+priv struct Range { from: i64, count: i64, step: i64 }
+/// The positions a slice selects. A step of zero selects none.
+priv fn slice_range(e: E, n: Node, len: i64) -> Range needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let at = n.at.to_u64()
+    let step = e.objs[at + 2]
+    if step != api.none() {
+        let zero = chk(Py.long_from(api.long_from(), 0))?
+        defer drop_ref(api, zero)
+        if cmp(api, step, zero, EQ)? { return Range { from: 0, count: 0, step: 1 } }
+    }
+    let s = chk(Py.o3(api.slice_new(), e.objs[at], e.objs[at + 1], step))?
+    defer drop_ref(api, s)
+    let a = 0i64
+    let b = 0i64
+    let c = 0i64
+    let _ = chki(Py.unpack(api.slice_unpack(), s, mut a, mut b, mut c))?
+    let count = Py.adjust(api.slice_adjust(), len, mut a, mut b, c)
+    Range { from: a, count, step: c }
+}
+
+/// Runs an expression only to see whether it matches.
+priv fn matches(mut e: E, id: u32, d: u32) -> bool needs { Py, std.Unsafe } fails { PyErr } {
+    let base = e.out.len()
+    eval(mut e, id, d)?
+    let some = e.out.len() > base
+    drop_out(mut e, base)
+    some
+}
+priv fn all_match(mut e: E, n: Node, d: u32) -> bool needs { Py, std.Unsafe } fails { PyErr } {
+    for i in n.at..n.at + n.n {
+        let id = e.kids[i.to_u64()]
+        if !matches(mut e, id, d)? { return false }
+    }
+    true
+}
+
+/// Pushes a child if the filter's expressions match it.
+priv fn emit_if(mut e: E, n: Node, d: u32, v: u64, path: u8, key: u64, idx: i64) needs { Py, std.Unsafe } fails { PyErr } {
+    if n.flag {
+        // `$` is found through the contexts, so the tested entry must have them.
+        let base = e.out.len()
+        emit_child(mut e, d, v, path, key, idx)
+        let c = e.out[base]
+        if !all_match(mut e, n, c)? { drop_out(mut e, base) }
+        return
+    }
+    let c = wrap(mut e, v)
+    // Testing runs Python code at times, which may remove the key.
+    let k = if key != 0 { own(e.api, key) } else { 0 }
+    let api = e.api
+    defer drop_ref(api, k)
+    if all_match(mut e, n, c)? { emit_child(mut e, d, v, path, key, idx) }
+    release(mut e, c)
+}
+priv fn eval_filter(mut e: E, n: Node, d: u32) needs { Py, std.Unsafe } fails { PyErr } {
+    let v = value_of(mut e, d)?
+    let api = e.api
+    if plain_dict(api, v) {
+        let pos = 0i64
+        let k = 0u64
+        let x = 0u64
+        while Py.next(api.dict_next(), v, mut pos, mut k, mut x) != 0 { emit_if(mut e, n, d, x, P_FIELD, k, 0)? }
+    } else if is_dict(api, v) {
+        let l = items_of(mut e, v)?
+        for i in 0i64..Py.n1(api.list_size(), l) {
+            let p = pair_at(mut e, l, i)?
+            emit_if(mut e, n, d, p.1, P_FIELD, p.0, 0)?
+        }
+    } else if is_list(api, v) {
+        let l = as_list(mut e, v)?
+        let i = 0i64
+        while i < Py.n1(api.list_size(), l) {
+            let x = Py.list_get(api.list_get(), l, i)
+            emit_if(mut e, n, d, x, P_INDEX, 0, i)?
+            i += 1
+        }
+    }
+}
+
+/// Whether an expression can match nothing in a plain scalar, so that `..` can pass over it.
+priv fn needs_container(e: E, id: u32) -> bool needs { std.Unsafe } {
+    let n = e.nodes[id.to_u64()]
+    if n.kind == K_CHILD { return needs_container(e, e.kids[n.at.to_u64()]) }
+    if n.kind == K_WHERE || n.kind == K_WHERENOT { return needs_container(e, n.a) }
+    if e.auto != 0 { return false }
+    if n.kind == K_FIELDS {
+        for i in n.at..n.at + n.n { if e.objs[i.to_u64()] == e.api.none() { return false } }
+        return true
+    }
+    n.kind == K_WILD || n.kind == K_INDEX || n.kind == K_SLICE || n.kind == K_FILTER
+}
+
+/// Matches inside `d` and pushes a frame if it has children. Takes over the use of `d`.
+priv fn visit(mut e: E, right: u32, d: u32) needs { Py, std.Unsafe } fails { PyErr } {
+    eval(mut e, right, d)?
+    let api = e.api
+    let v = value_of(mut e, d)?
+    // The frame owns the container: Python code that runs meanwhile may let go of it.
+    if is_scalar(api, v) { release(mut e, d) }
+    else if plain_dict(api, v) { e.frames.push(Frame { d, kind: 0, seq: own(api, v), pos: 0 }) }
+    else if is_list(api, v) {
+        let l = as_list(mut e, v)?
+        e.frames.push(Frame { d, kind: 1, seq: own(api, l), pos: 0 })
+    } else if is_dict(api, v) {
+        let l = items_of(mut e, v)?
+        e.frames.push(Frame { d, kind: 2, seq: own(api, l), pos: 0 })
+    } else { release(mut e, d) }
+}
+/// Depth first and in document order, without calling itself for each level.
+priv fn eval_descendants(mut e: E, n: Node, d: u32) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let base = e.out.len()
+    eval(mut e, n.a, d)?
+    let mid = e.out.len()
+    let right = e.nodes[n.b.to_u64()]
+    if right.kind == K_CUSTOM { drop_ref(api, attr(api, right.obj, api.s_find())?) }
+    let skip = needs_container(e, n.b)
+    let floor = e.frames.len()
+    for i in base..mid {
+        let left = e.out[i]
+        e.slab[(left >> 10).to_u64()][(left & 1023).to_u64()].rc += 1
+        visit(mut e, n.b, left)?
+        while e.frames.len() > floor {
+            let top = e.frames.len() - 1
+            let f = e.frames[top]
+            let k = 0u64
+            let x = 0u64
+            let more = false
+            if f.kind == 0 {
+                let pos = f.pos
+                more = Py.next(api.dict_next(), f.seq, mut pos, mut k, mut x) != 0
+                e.frames[top].pos = pos
+            } else if f.pos < Py.n1(api.list_size(), f.seq) {
+                more = true
+                e.frames[top].pos = f.pos + 1
+                if f.kind == 1 { x = Py.list_get(api.list_get(), f.seq, f.pos) } else {
+                    let p = pair_at(mut e, f.seq, f.pos)?
+                    k = p.0
+                    x = p.1
+                }
+            }
+            if !more {
+                e.frames.truncate(top)
+                drop_ref(api, f.seq)
+                release(mut e, f.d)
+                continue
+            }
+            if skip && is_scalar(api, x) { continue }
+            Py.v1(api.incref(), x)
+            if k != 0 { Py.v1(api.incref(), k) }
+            let path = if f.kind == 1 { P_INDEX } else { P_FIELD }
+            let c = entry(mut e, D { val: x, key: k, obj: 0, idx: f.pos, parent: f.d, rc: 1, path })
+            visit(mut e, n.b, c)?
+        }
+    }
+    drop_below(mut e, base, mid)
+}
+
+/// The topmost value, as `$` finds it.
+priv fn eval_root(mut e: E, d: u32) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let i = d
+    while e.slab[(i >> 10).to_u64()][(i & 1023).to_u64()].parent != NONE { i = e.slab[(i >> 10).to_u64()][(i & 1023).to_u64()].parent }
+    let t = e.slab[(i >> 10).to_u64()][(i & 1023).to_u64()]
+    let v = 0u64
+    if t.path == P_OBJ || t.path == P_AUTO {
+        let o = t.obj
+        while true {
+            let c = held_attr(mut e, o, api.s_context())?
+            if c == api.none() { break }
+            o = c
+        }
+        v = held_attr(mut e, o, api.s_value())?
+    } else { v = value_of(mut e, i)? }
+    let r = own(api, v)
+    let x = entry(mut e, D { val: r, key: 0, obj: 0, idx: 0, parent: NONE, rc: 1, path: P_ROOT })
+    e.out.push(x)
+}
+
+/// Calls a method written in Python for an expression this library does not know.
+priv fn eval_custom(mut e: E, n: Node, d: u32, name: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    let x = e.slab[(d >> 10).to_u64()][(d & 1023).to_u64()]
+    // A value that nobody has wrapped yet is passed on as it is.
+    let a = if x.idx == -1 && x.obj == 0 && x.parent == NONE { x.val } else { object_of(mut e, d)? }
+    let r = method1(api, n.obj, name, a)?
+    let l = Py.o1(api.to_list(), r)
+    drop_ref(api, r)
+    let good = chk(l)?
+    let _ = hold(mut e, good)
+    for i in 0i64..Py.n1(api.list_size(), l) {
+        let o = own(api, Py.list_get(api.list_get(), l, i))
+        let path = if is_a(api, o, api.auto_datum()) { P_AUTO } else if is_a(api, o, api.datum()) { P_OBJ } else { P_RAW }
+        let c = entry(mut e, D { val: 0, key: 0, obj: o, idx: 0, parent: NONE, rc: 1, path })
+        e.out.push(c)
+    }
+}
+
+/// `split(..)` of a value, or 0 with an exception set.
+priv fn split_value(api: Api, n: Node, v: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let chars = attr(api, n.obj, api.s_chars())?
+    defer drop_ref(api, chars)
+    let max = attr(api, n.obj, api.s_max_split())?
+    defer drop_ref(api, max)
+    let segment = attr(api, n.obj, api.s_segment())?
+    defer drop_ref(api, segment)
+    let args: [u64; 3] = [v, chars, max]
+    let parts = Py.call(api.method(), api.s_split(), args, 0)
+    if parts == 0 { return 0 }
+    if cmp(api, segment, api.star(), EQ)? { return parts }
+    defer drop_ref(api, parts)
+    let i = Py.o2(api.long_parse(), segment, 10)
+    if i == 0 { return 0 }
+    defer drop_ref(api, i)
+    Py.o2(api.get_item(), parts, i)
+}
+
+priv fn emit_key(mut e: E, val: u64, path: u8, parent: u32) {
+    let x = entry(mut e, D { val, key: 0, obj: 0, idx: 0, parent, rc: 1, path })
+    e.out.push(x)
+}
+
+/// Runs node `id` in the entry `d0`, which stays in use by the caller.
+priv fn eval(mut e: E, id: u32, d0: u32) needs { Py, std.Unsafe } fails { PyErr } {
+    let n = e.nodes[id.to_u64()]
+    let api = e.api
+    let d = d0
+    if e.slab[(d >> 10).to_u64()][(d & 1023).to_u64()].path == P_RAW && n.kind != K_CUSTOM {
+        // Something other than a match came from Python code. It is searched like any value.
+        // The new entry stays in use until the call ends.
+        let raw = e.slab[(d >> 10).to_u64()][(d & 1023).to_u64()].obj
+        d = wrap(mut e, raw)
+    }
+    match n.kind {
+        K_ROOT => eval_root(mut e, d)?
+        K_THIS => emit(mut e, d)
+        K_CHILD => eval_steps(mut e, n, d)?
+        K_FIELDS => {
+            let v = value_of(mut e, d)?
+            if n.flag { eval_wild(mut e, d, v, true)? } else {
+                for i in n.at..n.at + n.n {
+                    let name = e.objs[i.to_u64()]
+                    emit_field(mut e, d, v, name, false)?
+                }
+            }
+        }
+        K_WILD => {
+            let v = value_of(mut e, d)?
+            eval_wild(mut e, d, v, false)?
+        }
+        K_INDEX => {
+            let v = value_of(mut e, d)?
+            eval_index(mut e, n, d, v)?
+        }
+        K_SLICE => {
+            let v = value_of(mut e, d)?
+            if n.flag && is_dict(api, v) { emit_items(mut e, d, v)? }
+            else if is_array(api, v) {
+                let r = slice_range(e, n, length(api, v)?)?
+                let i = r.from
+                for c in 0..r.count {
+                    let x = element(mut e, v, i, 0)?
+                    emit_child(mut e, d, x, P_INDEX, 0, i)
+                    // The step can be the largest integer: do not go past the last one.
+                    if c + 1 < r.count { i += r.step }
+                }
+            }
+        }
+        K_PARENT => {
+            let x = e.slab[(d >> 10).to_u64()][(d & 1023).to_u64()]
+            if x.parent != NONE { emit(mut e, x.parent) } else {
+                let c = if x.path == P_OBJ || x.path == P_AUTO { held_attr(mut e, x.obj, api.s_context())? } else { api.none() }
+                if c == api.none() { fail raise_none(api, api.e_assertion()) }
+                let up = wrap(mut e, c)
+                e.out.push(up)
+            }
+        }
+        K_INTERSECT => { fail raise_none(api, api.e_not_implemented()) }
+        K_LEN => {
+            let v = value_of(mut e, d)?
+            let len = Py.n1(api.size(), v)
+            if len < 0 { catch_kind(api, api.e_type())? } else {
+                let val = chk(Py.long_from(api.long_from(), len))?
+                emit_key(mut e, val, P_LEN, NONE)
+            }
+        }
+        K_KEYS => {
+            let v = value_of(mut e, d)?
+            if is_scalar(api, v) || type_of(v) == api.t_list() { return }
+            let args: [u64; 1] = [v]
+            let k = Py.call(api.method(), api.s_keys(), args, 0)
+            let l = if k == 0 { 0 } else { Py.o1(api.to_list(), k) }
+            drop_ref(api, k)
+            if l == 0 { catch_kind(api, api.e_exception())? } else {
+                let _ = hold(mut e, l)
+                for i in 0i64..length(api, v)? {
+                    let val = own(api, chk(Py.list_get(api.list_get(), l, i))?)
+                    emit_key(mut e, val, P_KEYS, NONE)
+                }
+            }
+        }
+        K_PATH => {
+            let o = object_of(mut e, d)?
+            let path = held_attr(mut e, o, api.s_path())?
+            let s = Py.o1(api.str_of(), path)
+            if s == 0 { catch_kind(api, api.e_exception())? } else { emit_key(mut e, s, P_PATH, d) }
+        }
+        K_SUB => {
+            let v = value_of(mut e, d)?
+            let regex = held_attr(mut e, n.obj, api.s_regex())?
+            let repl = held_attr(mut e, n.obj, api.s_repl())?
+            let r = method2(api, regex, api.s_sub(), repl, v)?
+            let _ = hold(mut e, r)
+            if !cmp(api, r, v, EQ)? { emit_value(mut e, own(api, r)) }
+        }
+        K_SPLIT => {
+            let v = value_of(mut e, d)?
+            let r = split_value(api, n, v)?
+            if r == 0 { catch_kind(api, api.e_exception())? } else { emit_value(mut e, r) }
+        }
+        K_STR => {
+            let v = value_of(mut e, d)?
+            let s = chk(Py.o1(api.str_of(), v))?
+            emit_value(mut e, s)
+        }
+        K_CUSTOM => eval_custom(mut e, n, d0, api.s_find())?
+        _ => {
+            deeper(mut e)?
+            eval_nested(mut e, n, d)?
+            e.depth -= 1
+        }
+    }
+}
+
+priv fn eval_index(mut e: E, n: Node, d: u32, v: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let api = e.api
+    if !is_array(api, v) { return }
+    for i in n.at..n.at + n.n {
+        let len = length(api, v)?
+        if len == 0 { return }
+        let index = e.objs[i.to_u64()]
+        let p = position(api, index, len, v)?
+        if p >= 0 {
+            let x = element(mut e, v, p, index)?
+            emit_child(mut e, d, x, P_INDEX, index, 0)
+        }
+    }
+}
+
+/// The steps of a path: each runs in every match of the one before.
+priv fn eval_steps(mut e: E, n: Node, d: u32) needs { Py, std.Unsafe } fails { PyErr } {
+    deeper(mut e)?
+    let base = e.out.len()
+    let first = e.kids[n.at.to_u64()]
+    eval(mut e, first, d)?
+    for s in n.at + 1..n.at + n.n {
+        let step = e.kids[s.to_u64()]
+        let mid = e.out.len()
+        for i in base..mid {
+            let left = e.out[i]
+            // A generated ID has no children.
+            if e.slab[(left >> 10).to_u64()][(left & 1023).to_u64()].path != P_AUTO { eval(mut e, step, left)? }
+        }
+        drop_below(mut e, base, mid)
+    }
+    e.depth -= 1
+}
+
+/// The expressions that contain others.
+priv fn eval_nested(mut e: E, n: Node, d: u32) needs { Py, std.Unsafe } fails { PyErr } {
+    match n.kind {
+        K_DESC => eval_descendants(mut e, n, d)?
+        K_WHERE | K_WHERENOT => {
+            let base = e.out.len()
+            eval(mut e, n.a, d)?
+            let end = e.out.len()
+            let kept = base
+            for i in base..end {
+                let x = e.out[i]
+                if matches(mut e, n.b, x)? == (n.kind == K_WHERE) {
+                    e.out[i] = e.out[kept]
+                    e.out[kept] = x
+                    kept += 1
+                }
+            }
+            drop_out(mut e, kept)
+        }
+        K_UNION => {
+            eval(mut e, n.a, d)?
+            let x = e.slab[(d >> 10).to_u64()][(d & 1023).to_u64()]
+            if x.idx == -1 && x.parent == NONE {
+                // Each side wraps the value for itself, so that their matches have separate contexts.
+                let other = wrap(mut e, x.val)
+                eval(mut e, n.b, other)?
+                release(mut e, other)
+            } else { eval(mut e, n.b, d)? }
+        }
+        K_FILTER => eval_filter(mut e, n, d)?
+        K_EXPR => eval_expression(mut e, n, d)?
+        K_AND => { if all_match(mut e, n, d)? { emit(mut e, d) } }
+        K_OR => {
+            for i in n.at..n.at + n.n {
+                let c = e.kids[i.to_u64()]
+                if matches(mut e, c, d)? {
+                    emit(mut e, d)
+                    break
+                }
+            }
+        }
+        K_OPER => eval_operation(mut e, n, d)?
+        _ => eval_sorted(mut e, n, d)?
+    }
+}

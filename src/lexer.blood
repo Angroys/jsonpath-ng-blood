@@ -1,0 +1,293 @@
+/// Splits a JSONPath string into tokens, for the basic and the extended grammar.
+namespace jpng
+
+priv struct Lexer {
+    text: Vec<u32>
+    ext: bool
+    at: u64 = 0
+    line: i64 = 1
+    newline: i64 = 0
+    /// Where the last run of white space that was looked at begins and ends.
+    ws_from: u64 = 0
+    ws_to: u64 = 0
+}
+
+@derive(Copy)
+priv struct Tok {
+    ty: u8
+    /// The value (owned), or 0 for a fixed text such as `.`.
+    val: u64 = 0
+    line: i64 = 0
+    pos: i64 = 0
+    col: i64 = 0
+    quoted: bool = false
+    /// The Python token, if a lexer written in Python made it. Borrowed from `held`.
+    obj: u64 = 0
+}
+const T_UNKNOWN: u8 = 255
+
+priv fn letter(c: u32) -> bool { ((c | 32) >= 'a' && (c | 32) <= 'z') || c == '_' }
+priv fn ascii_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+priv fn wide_name(c: u32) -> bool { (c >= 0x4e00 && c <= 0x9fa5) || (c >= 0x1f600 && c <= 0x1f64f) }
+/// A character that continues a name.
+priv fn name_char(c: u32, ext: bool) -> bool {
+    letter(c) || ascii_digit(c) || c == '@' || c == '-' || (!ext && wide_name(c))
+}
+priv fn digit(api: Api, c: u32) -> bool needs { Py, std.Unsafe } {
+    if c < 128 { return ascii_digit(c) }
+    Py.is(api.is_digit(), c) != 0
+}
+priv fn space(api: Api, c: u32) -> bool needs { Py, std.Unsafe } {
+    if c < 128 { return c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) }
+    Py.is(api.is_space(), c) != 0
+}
+
+/// The character at `i`, or a value that is no character past the end.
+priv fn peek(l: Lexer, i: u64) -> u32 { if i < l.text.len() { l.text[i] } else { NONE } }
+priv fn word_at(l: Lexer, at: u64, word: str) -> bool {
+    if at + word.len() > l.text.len() { return false }
+    for i in 0..word.len() { if l.text[at + i] != word.byte(i).to_u32() { return false } }
+    true
+}
+priv fn piece(api: Api, l: Lexer, from: u64, to: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    chk(Py.text(api.text_from(), 4, l.text.view_of()[from..to]))?
+}
+
+priv fn literal(c: u32, ext: bool) -> u8 {
+    if c >= 128 { return T_UNKNOWN }
+    match c.to_u8() {
+        '*' => T_STAR
+        '.' => T_DOT
+        '[' => T_LBRA
+        ']' => T_RBRA
+        '(' => T_LPAR
+        ')' => T_RPAR
+        '$' => T_DOLLAR
+        ',' => T_COMMA
+        ':' => T_COLON
+        '|' => T_BAR
+        '&' => T_AMP
+        '~' => T_TILDE
+        '?' if ext => T_QUESTION
+        '@' if ext => T_AT
+        '+' if ext => T_PLUS
+        '/' if ext => T_SLASH
+        '-' if ext => T_MINUS
+        '!' if ext => T_BANG
+        _ => T_UNKNOWN
+    }
+}
+/// The text of a token that has no value of its own.
+priv fn fixed_text(ty: u8) -> str {
+    match ty {
+        0 => "!"
+        1 => "$$"
+        3 => "&"
+        4 => "("
+        5 => ")"
+        6 => "*"
+        7 => "+"
+        8 => ","
+        9 => "-"
+        10 => "."
+        11 => "/"
+        12 => ":"
+        13 => "?"
+        14 => "@"
+        15 => "&&"
+        17 => ".."
+        24 => "||"
+        26 => "where"
+        27 => "wherenot"
+        28 => "["
+        29 => "]"
+        30 => "|"
+        _ => "~"
+    }
+}
+/// The token's value as an owned Python object.
+priv fn tok_value(api: Api, t: Tok) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    if t.val != 0 { return own(api, t.val) }
+    chk(text_lit(api, fixed_text(t.ty)))?
+}
+
+priv fn lex_error(api: Api, l: Lexer, at: u64, what: str) -> PyErr needs { Py, std.Unsafe } {
+    let b: Vec<u32> = []
+    push_lit(mut b, "Error on line ")
+    push_num(mut b, l.line)
+    push_lit(mut b, ", col ")
+    push_num(mut b, at.to_i64() - l.newline)
+    push_lit(mut b, what)
+    b.push(l.text[at])
+    if what.byte(0) == ':' { b.push(' ') }
+    raise_text(api, api.e_lexer(), b)
+}
+
+/// The rest of a quoted name or of an operator in back quotes. `l.at` is after the first quote.
+priv fn quoted(api: Api, mut l: Lexer, quote: u32) -> Tok needs { Py, std.Unsafe } fails { PyErr } {
+    let b: Vec<u32> = []
+    while l.at < l.text.len() {
+        let c = l.text[l.at]
+        if c == quote {
+            let val = chk(Py.text(api.text_from(), 4, b))?
+            let pos = l.at.to_i64()
+            l.at += 1
+            let op = quote == '`'
+            return Tok { ty: if op { T_NAMED_OPERATOR } else { T_ID }, val, line: l.line, pos, col: pos - l.newline, quoted: !op }
+        }
+        if c == '\\' {
+            let next = peek(l, l.at + 1)
+            if next == NONE || next == '\n' {
+                fail lex_error(api, l, l.at, if quote == '`' { " while lexing backquoted operator: Unexpected character: " }
+                    else if quote == '"' { " while lexing doublequoted field: Unexpected character: " }
+                    else { " while lexing singlequoted field: Unexpected character: " })
+            }
+            b.push(next)
+            l.at += 2
+        } else {
+            b.push(c)
+            l.at += 1
+        }
+    }
+    fail raise(api, api.e_lexer(), "Unexpected EOF in string literal or identifier")
+}
+
+/// The next token. At the end its type is `T_END`.
+priv fn next_tok(api: Api, mut l: Lexer) -> Tok needs { Py, std.Unsafe } fails { PyErr } {
+    while l.at < l.text.len() {
+        let from = l.at
+        let c = l.text[from]
+        if c == ' ' || c == '\t' {
+            l.at += 1
+            continue
+        }
+        let t = Tok { ty: T_UNKNOWN, line: l.line, pos: from.to_i64(), col: from.to_i64() - l.newline }
+        if l.ext {
+            let yes = word_at(l, from, "true")
+            if yes || word_at(l, from, "false") {
+                let end = from + if yes { 4u64 } else { 5u64 }
+                let after = peek(l, end)
+                if after == NONE || !name_char(after, true) {
+                    l.at = end
+                    return Tok { ty: T_BOOL, val: own(api, if yes { api.true_() } else { api.false_() }), ..t }
+                }
+            }
+            // `,?\s*[/\\]`: the direction of a sort.
+            let ws = if c == ',' { from + 1 } else { from }
+            let end = ws
+            if ws >= l.ws_from && ws < l.ws_to { end = l.ws_to } else {
+                while end < l.text.len() && space(api, l.text[end]) { end += 1 }
+                l.ws_from = ws
+                l.ws_to = end
+            }
+            let dir = peek(l, end)
+            if dir == '/' || dir == '\\' {
+                l.at = end + 1
+                return Tok { ty: T_SORT_DIRECTION, val: piece(api, l, end, end + 1)?, ..t }
+            }
+        }
+        let named = if l.ext { letter(c) || (c == '@' && letter(peek(l, from + 1)) && peek(l, from + 1) != NONE) }
+            else { letter(c) || c == '@' || wide_name(c) }
+        if named {
+            let end = from + 1
+            while end < l.text.len() && name_char(l.text[end], l.ext) { end += 1 }
+            l.at = end
+            let ty = T_ID
+            if end - from == 5 && word_at(l, from, "where") { ty = T_WHERE }
+            if end - from == 8 && word_at(l, from, "wherenot") { ty = T_WHERENOT }
+            if l.ext && end - from == 4 && word_at(l, from, "null") { ty = T_NULL }
+            return Tok { ty, val: piece(api, l, from, end)?, ..t }
+        }
+        let first = if c == '-' { from + 1 } else { from }
+        if first < l.text.len() && digit(api, l.text[first]) {
+            let end = first
+            while end < l.text.len() && digit(api, l.text[end]) { end += 1 }
+            let real = false
+            if l.ext && peek(l, end) == '.' && end + 1 < l.text.len() && digit(api, l.text[end + 1]) {
+                real = true
+                end += 1
+                while end < l.text.len() && digit(api, l.text[end]) { end += 1 }
+            }
+            l.at = end
+            let s = piece(api, l, from, end)?
+            defer drop_ref(api, s)
+            if real { return Tok { ty: T_FLOAT, val: chk(Py.o1(api.float_parse(), s))?, ..t } }
+            return Tok { ty: T_NUMBER, val: chk(Py.o2(api.long_parse(), s, 10))?, ..t }
+        }
+        if c == '\'' || c == '"' || c == '`' {
+            l.at += 1
+            return quoted(api, mut l, c)?
+        }
+        if c == '\n' {
+            l.at += 1
+            l.line += 1
+            l.newline = from.to_i64()
+            continue
+        }
+        let n = peek(l, from + 1)
+        if l.ext {
+            let len = 0u64
+            if c == '=' { len = if n == '~' || n == '=' { 2 } else { 1 } }
+            if c == '<' || c == '>' { len = if n == '=' { 2 } else { 1 } }
+            if c == '!' && n == '=' { len = 2 }
+            if len > 0 {
+                l.at = from + len
+                return Tok { ty: T_FILTER_OP, val: piece(api, l, from, from + len)?, ..t }
+            }
+            if n == c && (c == '|' || c == '&') {
+                l.at += 2
+                return Tok { ty: if c == '|' { T_OR } else { T_AND }, ..t }
+            }
+        }
+        if c == '.' && n == '.' {
+            l.at += 2
+            return Tok { ty: T_DOUBLEDOT, ..t }
+        }
+        let ty = literal(c, l.ext)
+        if ty == T_UNKNOWN { fail lex_error(api, l, from, ": Unexpected character: ") }
+        l.at += 1
+        return Tok { ty, ..t }
+    }
+    Tok { ty: T_END }
+}
+
+/// A lexer for a Python string, or the error the original gives for anything else.
+priv fn new_lexer(api: Api, s: u64, ext: bool) -> Lexer needs { Py, std.Unsafe } fails { PyErr } {
+    if is_a(api, s, api.t_bytes()) {
+        // The original only notices bytes when it looks at the first one.
+        if Py.n1(api.size(), s) == 0 { return Lexer { text: [], ext } }
+        fail raise(api, api.e_type(), "'in <string>' requires string as left operand, not int")
+    }
+    if !is_a(api, s, api.t_str()) {
+        // Not a sequence is a TypeError, any other sequence a ValueError.
+        let one = chk(Py.long_from(api.long_from(), 1))?
+        defer drop_ref(api, one)
+        let slice = chk(Py.o3(api.slice_new(), 0, one, 0))?
+        defer drop_ref(api, slice)
+        let head = chk(Py.o2(api.get_item(), s, slice))?
+        drop_ref(api, head)
+        fail raise(api, api.e_value(), "Expected a string")
+    }
+    let text: Vec<u32> = []
+    push_text(api, mut text, s)?
+    Lexer { text, ext }
+}
+
+/// Appends the tokens to `out` as tuples (type, value, lineno, lexpos, col, quoted).
+priv fn lex_all(api: Api, s: u64, ext: bool, out: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let l = new_lexer(api, s, ext)?
+    while true {
+        let t = next_tok(api, mut l)?
+        if t.ty == T_END { break }
+        defer drop_ref(api, t.val)
+        let row = chk(Py.o1(api.tuple_new(), 6))?
+        defer drop_ref(api, row)
+        let _ = chki(Py.i3(api.tuple_set(), row, 0, own(api, Py.o2(api.tuple_get(), api.term_names(), t.ty.to_u64()))))?
+        let _ = chki(Py.i3(api.tuple_set(), row, 1, tok_value(api, t)?))?
+        let _ = chki(Py.i3(api.tuple_set(), row, 2, chk(Py.long_from(api.long_from(), t.line))?))?
+        let _ = chki(Py.i3(api.tuple_set(), row, 3, chk(Py.long_from(api.long_from(), t.pos))?))?
+        let _ = chki(Py.i3(api.tuple_set(), row, 4, chk(Py.long_from(api.long_from(), t.col))?))?
+        let _ = chki(Py.i3(api.tuple_set(), row, 5, own(api, if t.quoted { api.true_() } else { api.false_() })))?
+        let _ = chki(Py.i2(api.list_append(), out, row))?
+    }
+}

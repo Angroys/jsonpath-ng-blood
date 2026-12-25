@@ -1,0 +1,371 @@
+/// JSONPath for Python objects: a port of jsonpath-ng 1.18.0.
+///
+/// Python passes the addresses of its C API and of the objects this library needs as one table
+/// (`Api`). Every Python object is a raw `PyObject *` in a `u64`. Python holds its lock during
+/// every call. A failed Python call leaves its exception set, and `PyErr` carries that upwards.
+namespace jpng
+
+const K_CUSTOM: u8 = 0
+const K_ROOT: u8 = 1
+const K_THIS: u8 = 2
+const K_CHILD: u8 = 3
+const K_FIELDS: u8 = 4
+const K_INDEX: u8 = 5
+const K_WILD: u8 = 6
+const K_SLICE: u8 = 7
+const K_DESC: u8 = 8
+const K_WHERE: u8 = 9
+const K_WHERENOT: u8 = 10
+const K_PARENT: u8 = 11
+const K_UNION: u8 = 12
+const K_INTERSECT: u8 = 13
+const K_FILTER: u8 = 14
+const K_EXPR: u8 = 15
+const K_AND: u8 = 16
+const K_OR: u8 = 17
+const K_OPER: u8 = 18
+const K_SORTED: u8 = 19
+const K_LEN: u8 = 20
+const K_KEYS: u8 = 21
+const K_PATH: u8 = 22
+const K_SUB: u8 = 23
+const K_SPLIT: u8 = 24
+const K_STR: u8 = 25
+
+const LT: i32 = 0
+const LE: i32 = 1
+const EQ: i32 = 2
+const NE: i32 = 3
+const GT: i32 = 4
+const GE: i32 = 5
+
+priv extern service Py {
+    @indirect fn o0(fp: u64) -> u64;
+    @indirect fn o1(fp: u64, a: u64) -> u64;
+    @indirect fn o2(fp: u64, a: u64, b: u64) -> u64;
+    @indirect fn o3(fp: u64, a: u64, b: u64, c: u64) -> u64;
+    @indirect fn i0(fp: u64) -> i32;
+    @indirect fn i1(fp: u64, a: u64) -> i32;
+    @indirect fn i2(fp: u64, a: u64, b: u64) -> i32;
+    @indirect fn i3(fp: u64, a: u64, b: u64, c: u64) -> i32;
+    @indirect fn n1(fp: u64, a: u64) -> i64;
+    @indirect fn v0(fp: u64);
+    @indirect fn v1(fp: u64, a: u64);
+    @indirect fn v2(fp: u64, a: u64, b: u64);
+    @indirect fn long_as(fp: u64, a: u64, mut over: i32) -> i64;
+    @indirect fn long_from(fp: u64, a: i64) -> u64;
+    @indirect fn compare(fp: u64, a: u64, b: u64, op: i32) -> u64;
+    @indirect fn next(fp: u64, d: u64, mut pos: i64, mut k: u64, mut v: u64) -> i32;
+    /// `PyObject_Vectorcall` and `PyObject_VectorcallMethod`: the slice is `args` and `nargsf`.
+    @indirect fn call(fp: u64, f: u64, args: [u64], names: u64) -> u64;
+    /// The same with one keyword argument and no positional one.
+    @indirect fn call_kw(fp: u64, f: u64, @ptr args: [u64], count: u64, names: u64) -> u64;
+    @indirect fn ucs4(fp: u64, text: u64, mut out: [u32], null: i32) -> u64;
+    @indirect fn text(fp: u64, width: i32, chars: [u32]) -> u64;
+    @indirect fn bytes(fp: u64, bytes: [u8]) -> u64;
+    @indirect fn set_slice(fp: u64, list: u64, from: i64, to: i64, with: u64) -> i32;
+    @indirect fn unpack(fp: u64, slice: u64, mut start: i64, mut stop: i64, mut step: i64) -> i32;
+    @indirect fn adjust(fp: u64, len: i64, mut start: i64, mut stop: i64, step: i64) -> i64;
+    @indirect fn is(fp: u64, c: u32) -> i32;
+    /// `PyList_SetItem`, which takes the reference to `v`.
+    @indirect fn list_put(fp: u64, list: u64, i: i64, v: u64) -> i32;
+    /// `memmove` of nothing, which returns the address of `at`.
+    @indirect fn address(fp: u64, mut at: i64, from: u64, count: u64) -> u64;
+    @indirect fn list_get(fp: u64, list: u64, i: i64) -> u64;
+}
+
+/// A Python exception is set.
+priv struct PyErr {}
+
+/// A node of the expression that is evaluated.
+@derive(Copy)
+priv struct Node {
+    kind: u8
+    /// Fields and Slice: the deprecated wildcard. Filter: uses `$`. Expression: the value is a path.
+    flag: bool = false
+    /// Expression: the operator.
+    op: u8 = 0
+    a: u32 = NONE
+    b: u32 = NONE
+    /// A range of `kids` (Child, Filter, And, Or, Sorted) or of `objs` (Fields, Index, Slice).
+    at: u32 = 0
+    n: u32 = 0
+    obj: u64
+    val: u64 = 0
+}
+const NONE: u32 = 0xffff_ffff
+
+/// A value that was found. It becomes a Python `DatumInContext` only if Python gets to see it.
+@derive(Copy)
+priv struct D {
+    /// 0 until `value_of` reads it from `obj`.
+    val: u64
+    key: u64
+    obj: u64
+    idx: i64
+    parent: u32
+    /// Uses of this entry; an unused entry lets go of its objects.
+    rc: u32
+    path: u8
+}
+const P_THIS: u8 = 0
+const P_ROOT: u8 = 1
+const P_FIELD: u8 = 2
+const P_INDEX: u8 = 3
+const P_LEN: u8 = 4
+const P_KEYS: u8 = 5
+const P_PATH: u8 = 6
+/// `obj` is a DatumInContext from outside.
+const P_OBJ: u8 = 7
+const P_AUTO: u8 = 8
+/// `obj` is anything else, returned by a `find` written in Python.
+const P_RAW: u8 = 9
+
+/// A container whose children `..` is visiting.
+@derive(Copy)
+priv struct Frame { d: u32, kind: u8, seq: u64, pos: i64 }
+
+priv struct E {
+    api: Api
+    auto: u64 = 0
+    nodes: Vec<Node> = []
+    kids: Vec<u32> = []
+    objs: Vec<u64> = []
+    held: Vec<u64> = []
+    slab: Vec<Vec<D>> = []
+    free: Vec<u32> = []
+    out: Vec<u32> = []
+    frames: Vec<Frame> = []
+    depth: u32 = 0
+    limit: u32 = 0
+    /// The lowest address that the stack may reach.
+    floor: u64 = 0
+}
+
+/// How deep this library calls itself, whatever Python's own limit is.
+const MAX_DEPTH: u32 = 3000
+
+priv fn read_api(table: u64) -> Api needs { std.Unsafe } { Api { at: table } }
+/// The table's address is the content of the bytes object each function is bound to.
+priv fn bound_api(bound: u64) -> Api needs { std.Unsafe } { read_api(std.ffi.Ptr.from_raw<u64>(bound + 32).read()) }
+priv fn arg(args: u64, i: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(args).read_at(i) }
+priv fn type_of(o: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(o + 8).read() }
+priv fn field(o: u64, at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(o + at).read() }
+priv fn set_field(o: u64, at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(o + at).write(v) }
+
+priv fn own(api: Api, o: u64) -> u64 needs { Py, std.Unsafe } {
+    Py.v1(api.incref(), o)
+    o
+}
+priv fn drop_ref(api: Api, o: u64) needs { Py, std.Unsafe } { if o != 0 { Py.v1(api.decref(), o) } }
+priv fn chk(o: u64) -> u64 fails { PyErr } {
+    if o == 0 { fail PyErr {} }
+    o
+}
+priv fn chki(r: i32) -> bool fails { PyErr } {
+    if r < 0 { fail PyErr {} }
+    r != 0
+}
+
+priv fn raise_none(api: Api, kind: u64) -> PyErr needs { Py, std.Unsafe } {
+    Py.v1(api.err_none(), kind)
+    PyErr {}
+}
+priv fn raise(api: Api, kind: u64, msg: str) -> PyErr needs { Py, std.Unsafe } {
+    let m = text_lit(api, msg)
+    if m != 0 { Py.v2(api.err_object(), kind, m) }
+    drop_ref(api, m)
+    PyErr {}
+}
+priv fn raise_text(api: Api, kind: u64, msg: Vec<u32>) -> PyErr needs { Py, std.Unsafe } {
+    let m = Py.text(api.text_from(), 4, msg)
+    if m != 0 { Py.v2(api.err_object(), kind, m) }
+    drop_ref(api, m)
+    PyErr {}
+}
+/// Clears the exception if it is of this kind, or fails with it.
+priv fn catch_kind(api: Api, kind: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    if Py.i1(api.err_matches(), kind) == 0 { fail PyErr {} }
+    Py.v0(api.err_clear())
+}
+
+/// A new Python string of ASCII text.
+priv fn text_lit(api: Api, s: str) -> u64 needs { Py, std.Unsafe } {
+    let b: Vec<u32> = []
+    push_lit(mut b, s)
+    Py.text(api.text_from(), 4, b)
+}
+priv fn push_lit(mut b: Vec<u32>, s: str) { for i in 0..s.len() { b.push(s.byte(i).to_u32()) } }
+priv fn push_num(mut b: Vec<u32>, n: i64) {
+    let s = ""
+    std.text.push_i64(mut s, n)
+    push_lit(mut b, s)
+}
+/// Appends the text of a Python string.
+priv fn push_text(api: Api, mut b: Vec<u32>, o: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    let n = Py.n1(api.text_len(), o)
+    if n < 0 { fail PyErr {} }
+    if n == 0 { return }
+    let t: Vec<u32> = Vec.filled(n.to_u64(), 0)
+    let _ = chk(Py.ucs4(api.text_ucs4(), o, mut t, 0))?
+    if b.len() == 0 { b = t } else { b.append_copy(t) }
+}
+/// Appends `str(o)`, or `repr(o)`.
+priv fn push_str_of(api: Api, mut b: Vec<u32>, o: u64, repr: bool) needs { Py, std.Unsafe } fails { PyErr } {
+    let s = chk(Py.o1(if repr { api.repr_of() } else { api.str_of() }, o))?
+    defer drop_ref(api, s)
+    push_text(api, mut b, s)?
+}
+
+priv fn attr(api: Api, o: u64, name: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } { chk(Py.o2(api.get_attr(), o, name))? }
+priv fn call1(api: Api, f: u64, a: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let args: [u64; 1] = [a]
+    chk(Py.call(api.vectorcall(), f, args, 0))?
+}
+priv fn call2(api: Api, f: u64, a: u64, b: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let args: [u64; 2] = [a, b]
+    chk(Py.call(api.vectorcall(), f, args, 0))?
+}
+priv fn call3(api: Api, f: u64, a: u64, b: u64, c: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let args: [u64; 3] = [a, b, c]
+    chk(Py.call(api.vectorcall(), f, args, 0))?
+}
+priv fn method0(api: Api, o: u64, name: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let args: [u64; 1] = [o]
+    chk(Py.call(api.method(), name, args, 0))?
+}
+priv fn method1(api: Api, o: u64, name: u64, a: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let args: [u64; 2] = [o, a]
+    chk(Py.call(api.method(), name, args, 0))?
+}
+priv fn method2(api: Api, o: u64, name: u64, a: u64, b: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let args: [u64; 3] = [o, a, b]
+    chk(Py.call(api.method(), name, args, 0))?
+}
+priv fn method3(api: Api, o: u64, name: u64, a: u64, b: u64, c: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let args: [u64; 4] = [o, a, b, c]
+    chk(Py.call(api.method(), name, args, 0))?
+}
+/// `a <op> b`, as a truth value.
+priv fn cmp(api: Api, a: u64, b: u64, op: i32) -> bool needs { Py, std.Unsafe } fails { PyErr } {
+    let r = chk(Py.compare(api.compare(), a, b, op))?
+    if r == api.true_() || r == api.false_() {
+        Py.v1(api.decref(), r)
+        return r == api.true_()
+    }
+    defer drop_ref(api, r)
+    chki(Py.i1(api.truth(), r))?
+}
+
+priv fn is_a(api: Api, o: u64, t: u64) -> bool needs { Py, std.Unsafe } {
+    let k = type_of(o)
+    k == t || Py.i2(api.subtype(), k, t) != 0
+}
+/// Whether the value is of a built-in type that holds nothing: it has no children, no `get` and no `keys`.
+priv fn is_scalar(api: Api, v: u64) -> bool needs { std.Unsafe } {
+    if v == api.none() { return true }
+    let t = type_of(v)
+    t == api.t_str() || t == api.t_int() || t == api.t_float() || t == api.t_bool()
+}
+priv fn is_list(api: Api, v: u64) -> bool needs { Py, std.Unsafe } { is_a(api, v, api.t_list()) }
+priv fn is_dict(api: Api, v: u64) -> bool needs { Py, std.Unsafe } { is_a(api, v, api.t_dict()) }
+/// Dicts whose items are read directly. Others may define their own `items`.
+priv fn plain_dict(api: Api, v: u64) -> bool needs { std.Unsafe } {
+    let t = type_of(v)
+    t == api.t_dict() || t == api.t_default()
+}
+
+priv fn kind_of(api: Api, o: u64) -> u8 needs { std.Unsafe } {
+    let t = type_of(o)
+    for k in 1u8..26 { if api.kinds(k.to_u64()) == t { return k } }
+    K_CUSTOM
+}
+
+/// A new instance of an expression class, without calling its `__init__`.
+priv fn new_expr(api: Api, kind: u8) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    chk(Py.o3(api.new_object(), api.kinds(kind.to_u64()), api.empty_tuple(), 0))?
+}
+/// Sets an attribute to an owned value and gives up the reference.
+priv fn put(api: Api, o: u64, name: u64, v: u64) needs { Py, std.Unsafe } fails { PyErr } {
+    defer drop_ref(api, v)
+    let _ = chki(Py.i3(api.set_attr(), o, name, v))?
+}
+/// A pair expression such as `Child(left, right)`. Takes both references.
+priv fn new_pair(api: Api, kind: u8, left: u64, right: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let o = new_expr(api, kind)?
+    put(api, o, api.s_left(), left)?
+    put(api, o, api.s_right(), right)?
+    o
+}
+priv fn tuple1(api: Api, item: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let t = chk(Py.o1(api.tuple_new(), 1))?
+    // PyTuple_SetItem takes the reference.
+    let _ = chki(Py.i3(api.tuple_set(), t, 0, item))?
+    t
+}
+/// `Fields` of a tuple of plain names. Takes the reference.
+priv fn new_fields(api: Api, names: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let o = new_expr(api, K_FIELDS)?
+    put(api, o, api.s_fields(), names)?
+    let _ = chki(Py.i3(api.set_attr(), o, api.s_wild(), api.false_()))?
+    o
+}
+priv fn new_field(api: Api, name: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } { new_fields(api, tuple1(api, own(api, name))?)? }
+/// `Index` of a tuple. Takes the reference.
+priv fn new_index(api: Api, indices: u64) -> u64 needs { Py, std.Unsafe } fails { PyErr } {
+    let o = new_expr(api, K_INDEX)?
+    put(api, o, api.s_indices(), indices)?
+    o
+}
+
+/// About where the stack is now.
+priv fn stack_address(api: Api) -> u64 needs { Py, std.Unsafe } {
+    let here = 0i64
+    Py.address(api.memmove(), mut here, api.at, 0)
+}
+/// The end of this thread's stack with some room to spare, also for Python code that is called.
+/// Where the system does not tell its size, 4 MB from here.
+priv fn stack_floor(api: Api) -> u64 needs { Py, std.Unsafe } {
+    let here = stack_address(api)
+    if api.thread() == 0 { return if here > STACK_BUDGET { here - STACK_BUDGET } else { 0 } }
+    let thread = Py.o0(api.thread())
+    let low = Py.o1(api.stack_top(), thread) - Py.o1(api.stack_size(), thread)
+    low + STACK_ROOM
+}
+const STACK_BUDGET: u64 = 4_194_304
+const STACK_ROOM: u64 = 131_072
+
+priv fn deeper(mut e: E) needs { Py, std.Unsafe } fails { PyErr } {
+    e.depth += 1
+    if e.depth > e.limit || stack_address(e.api) < e.floor {
+        fail raise(e.api, e.api.e_recursion(), "maximum recursion depth exceeded")
+    }
+}
+
+priv fn engine(api: Api) -> E needs { Py, std.Unsafe } {
+    let limit = Py.i0(api.recursion_limit()).to_u32()
+    // The setting is read on every call. A dict lookup that finds nothing leaves it off.
+    let auto = Py.o2(api.dict_get(), api.module(), api.s_auto())
+    if auto == 0 || auto == api.none() { auto = 0 } else { Py.v1(api.incref(), auto) }
+    E { api, auto, floor: stack_floor(api), limit: if limit < MAX_DEPTH { limit } else { MAX_DEPTH } }
+}
+/// Gives back every reference that is still held, also after a failure.
+priv fn finish(mut e: E) needs { Py, std.Unsafe } {
+    drop_ref(e.api, e.auto)
+    for p in 0..e.slab.len() {
+        for i in 0..e.slab[p].len() {
+            let d = e.slab[p][i]
+            if d.rc == 0 { continue }
+            drop_ref(e.api, d.val)
+            drop_ref(e.api, d.key)
+            drop_ref(e.api, d.obj)
+        }
+    }
+    for i in 0..e.frames.len() { drop_ref(e.api, e.frames[i].seq) }
+    for i in 0..e.held.len() { drop_ref(e.api, e.held[i]) }
+}
+/// Keeps an owned reference until the call ends.
+priv fn hold(mut e: E, o: u64) -> u64 {
+    e.held.push(o)
+    o
+}
