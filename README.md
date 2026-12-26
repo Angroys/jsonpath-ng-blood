@@ -1,8 +1,6 @@
-# jsonpath-ng-blood
+# jsonpath-ng-blood: a jsonpath-ng alternative in Blood for JSONPath queries in Python
 
-jsonpath-ng 1.18.0 rebuilt in Blood, for Python 3.11 and newer. The modules,
-classes, functions, arguments, results, warnings and errors are those of the original, under the
-import name `jsonpath_ng_blood`.
+jsonpath-ng-blood is an independent port of [jsonpath-ng](https://github.com/jsonpath-ng/jsonpath-ng) 1.18.0 rebuilt in [Blood](https://github.com/anomalyco/blood) for Python 3.11 and newer. It lexes, parses, evaluates, changes, and prints JSONPath expressions on Python objects through Python's C API and a `ctypes` wrapper, keeping the original modules, classes, functions, arguments, results, warnings, and errors under `jsonpath_ng_blood` or as a drop-in for `import jsonpath_ng`. It is for Python developers on Apple silicon Macs (macOS 15 or later) who want faster JSONPath parsing and querying without changing existing code. It is not affiliated with jsonpath-ng, omits PLY parser internals, and refuses free-threaded CPython builds with an `ImportError`.
 
 ```python
 from jsonpath_ng_blood.ext import parse
@@ -14,6 +12,8 @@ data = {"book": [{"title": "A", "price": 5}, {"title": "B", "price": 20}]}
 
 The library in `src/` lexes, parses, evaluates, changes and prints. It works on Python's own objects
 through Python's C API. The Python files hold the classes and load the library with `ctypes`.
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Install
 
@@ -94,3 +94,17 @@ once every path has been read. The rest of the difference is working memory of t
 
 A port of [jsonpath-ng](https://github.com/jsonpath-ng/jsonpath-ng) by Tomas Aparicio, Kurt McKee and
 contributors. Apache License 2.0, like the original: see `LICENSE` and `NOTICE`.
+
+## Questions
+
+### Can jsonpath-ng-blood replace jsonpath-ng?
+
+For standard JSONPath parsing, querying, and updating on 64-bit CPython on macOS arm64, it takes the place of `import jsonpath_ng` and passes 1,598 of the original's tests. However, it removes PLY internals (`_ply`, `_ply_tables`, `t_*`, and `p_*` methods), omits some private helpers, refuses free-threaded CPython builds, and has only been built and tested on macOS arm64.
+
+### How fast is jsonpath-ng-blood compared to jsonpath-ng?
+
+In benchmarks measured by this project on Apple silicon with Python 3.12 (median of 11 runs), parsing `$.store.book[*].title` took 0.0020 ms versus 0.226 ms for jsonpath-ng, and finding `$..price` on 2000 books took 0.75 ms versus 24.0 ms. In a mixed task on Python 3.13 on an M4 Mac, this project measured 0.822 ms and 26 MB peak memory versus 6.32 ms and 32 MB for the original.
+
+### Does jsonpath-ng-blood work with custom jsonpath-ng parser subclasses?
+
+Subclasses that override `tokenize`, `parse`, or `parse_token_stream` work as in jsonpath-ng. Subclasses that define PLY rules (`t_*` or `p_*`), `tokens`, `literals`, or `precedence` raise `NotImplementedError`, and overriding `Fields.get_field_datum`, `Fields.reified_fields`, or `SortedThis._compare` has no effect.
